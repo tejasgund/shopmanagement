@@ -346,7 +346,107 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
                 "Razorpay. Required for the webhook to work; leave blank when saving "
                 "other settings to keep it unchanged.",
     },
+
+    # ── WhatsApp / SMS notifications (Fast2SMS) ─────────────────────────
+    # Edited on the admin "WhatsApp" screen (routers/notifications.py), not
+    # the general Settings page - see describe_for(). Per-event switches and
+    # template choices live in the notification_templates table instead.
+    "notify.enabled": {
+        "value": False, "type": "bool", "category": "WhatsApp",
+        "label": "WhatsApp notifications on",
+        "help": "Master switch. When off, nothing is sent and nothing is queued.",
+    },
+    "notify.test_mode": {
+        "value": True, "type": "bool", "category": "WhatsApp",
+        "label": "Test mode",
+        "help": "Every message goes to the test number below instead of the tenant. "
+                "Turn off only after the test messages look right.",
+    },
+    "notify.test_number": {
+        "value": "", "type": "str", "category": "WhatsApp",
+        "label": "Test number",
+        "help": "10-digit mobile number that receives every message while test mode is on.",
+    },
+    "notify.fast2sms_api_key": {
+        "value": "", "type": "secret", "category": "WhatsApp",
+        "label": "Fast2SMS API key",
+        "help": "Fast2SMS panel -> Dev API. Never shown again once saved; leave blank to keep it.",
+    },
+    "notify.wa_phone_number_id": {
+        "value": "", "type": "str", "category": "WhatsApp",
+        "label": "WhatsApp Phone Number ID",
+        "help": "Fast2SMS panel -> WhatsApp -> API (a long number).",
+    },
+    "notify.wa_waba_id": {
+        "value": "", "type": "str", "category": "WhatsApp",
+        "label": "WhatsApp Business Account (WABA) ID",
+        "help": "Needed to load your approved templates from Fast2SMS.",
+    },
+    "notify.wa_api_version": {
+        "value": "v26.0", "type": "str", "category": "WhatsApp",
+        "label": "API version",
+        "help": "Leave as is unless Fast2SMS tells you to change it.",
+    },
+    "notify.wa_default_language": {
+        "value": "en", "type": "str", "category": "WhatsApp",
+        "label": "Default template language code",
+        "help": "The language the templates were approved in (e.g. en, en_US, mr). "
+                "A template's own language from Fast2SMS is used when known.",
+    },
+    "notify.quiet_start_hour": {
+        "value": 21, "type": "int", "category": "WhatsApp",
+        "label": "Quiet hours start (0-23)",
+        "help": "From this hour, messages wait until quiet hours end. Same value as end = no quiet hours.",
+    },
+    "notify.quiet_end_hour": {
+        "value": 9, "type": "int", "category": "WhatsApp",
+        "label": "Quiet hours end (0-23)",
+        "help": "Messages held overnight are sent from this hour.",
+    },
+    "notify.daily_reminder_limit": {
+        "value": 3, "type": "int", "category": "WhatsApp",
+        "label": "Max reminders per tenant per day",
+        "help": "Reminders only. Bills, receipts and other confirmations are never held back.",
+    },
+    "notify.admin_numbers": {
+        "value": "", "type": "str", "category": "WhatsApp",
+        "label": "Admin numbers",
+        "help": "Comma-separated 10-digit numbers that receive the admin alerts.",
+    },
+    "notify.public_base_url": {
+        "value": "", "type": "str", "category": "WhatsApp",
+        "label": "Public website address",
+        "help": "e.g. https://rent.example.com - used for the login link in messages and "
+                "for receipt PDFs. Leave blank to send messages without links/PDFs.",
+    },
+    "notify.low_balance_alert": {
+        "value": 100.0, "type": "float", "category": "WhatsApp",
+        "label": "Low wallet balance warning (₹)",
+        "help": "Show a warning when the Fast2SMS wallet falls below this.",
+    },
+    "notify.webhook_token": {
+        "value": "", "type": "str", "category": "WhatsApp",
+        "label": "Delivery webhook token",
+        "help": "Part of the delivery-status webhook URL. Created automatically.",
+    },
+    "notify.sms_enabled": {
+        "value": False, "type": "bool", "category": "WhatsApp",
+        "label": "SMS (DLT) on",
+        "help": "Needs a DLT-registered sender ID and DLT templates. Keep off until DLT is done.",
+    },
+    "notify.sms_sender_id": {
+        "value": "", "type": "str", "category": "WhatsApp",
+        "label": "SMS sender ID (DLT)",
+        "help": "3-6 letter DLT-approved sender ID.",
+    },
+    "notify.sms_fallback": {
+        "value": True, "type": "bool", "category": "WhatsApp",
+        "label": "Send SMS when WhatsApp fails",
+        "help": "Only when SMS is on and that message has a DLT template set.",
+    },
 }
+
+NOTIFY_PREFIX = "notify."
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -403,8 +503,12 @@ def describe_for(app: str) -> list:
     Keeps the ownership rule in one place instead of every endpoint
     re-deciding what it is allowed to show.
     """
+    if app == "notify":
+        return [item for item in describe() if str(item["key"]).startswith(NOTIFY_PREFIX)]
     want_scheduler = app == "scheduler"
-    return [item for item in describe() if is_scheduler_key(item["key"]) == want_scheduler]
+    return [item for item in describe()
+            if is_scheduler_key(item["key"]) == want_scheduler
+            and (want_scheduler or not str(item["key"]).startswith(NOTIFY_PREFIX))]
 
 
 def _coerce(raw: Any, type_name: str) -> Any:
@@ -603,5 +707,27 @@ def _validate(values: Dict[str, Any], current: Optional[Dict[str, Any]] = None) 
                 f"Unsupported photo type(s): {', '.join(unsupported)}. "
                 "Supported: jpg, jpeg, png, webp"
             )
+    for key in ("notify.quiet_start_hour", "notify.quiet_end_hour"):
+        if key in values and not (0 <= int(values[key]) <= 23):
+            raise ValueError("Quiet hours must be between 0 and 23")
+    if "notify.daily_reminder_limit" in values and not (1 <= int(values["notify.daily_reminder_limit"]) <= 20):
+        raise ValueError("Reminders per day must be between 1 and 20")
+    if "notify.test_number" in values and str(values["notify.test_number"]).strip():
+        digits = "".join(ch for ch in str(values["notify.test_number"]) if ch.isdigit())[-10:]
+        if len(digits) != 10 or digits[0] not in "6789":
+            raise ValueError("Test number must be a 10-digit Indian mobile number")
+    if "notify.admin_numbers" in values and str(values["notify.admin_numbers"]).strip():
+        for part in str(values["notify.admin_numbers"]).split(","):
+            digits = "".join(ch for ch in part if ch.isdigit())[-10:]
+            if part.strip() and (len(digits) != 10 or digits[0] not in "6789"):
+                raise ValueError(f"Admin number '{part.strip()}' is not a 10-digit Indian mobile number")
+    if "notify.public_base_url" in values and str(values["notify.public_base_url"]).strip():
+        u = str(values["notify.public_base_url"]).strip()
+        if not (u.startswith("https://") or u.startswith("http://")):
+            raise ValueError("Public website address must start with https://")
+    if "notify.sms_sender_id" in values and str(values["notify.sms_sender_id"]).strip():
+        sid = str(values["notify.sms_sender_id"]).strip()
+        if not (3 <= len(sid) <= 6 and sid.isalpha()):
+            raise ValueError("SMS sender ID must be 3-6 letters")
     if "app.name" in values and not str(values["app.name"]).strip():
         raise ValueError("Application name cannot be empty")

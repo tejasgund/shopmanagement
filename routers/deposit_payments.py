@@ -64,6 +64,16 @@ def create_deposit_payment(
     db.add(dp)
     db.flush()
     write_audit(db, actor.id, "CREATE", "deposit_payments", dp.id, new_data=body.model_dump())
+    from services import notifications
+    paid_now = already_paid + float(body.amount)
+    notifications.notify(
+        db, "deposit_received", user=user, related=("deposit", dp.id), actor_id=actor.id,
+        dedupe=f"deposit:{dp.id}",
+        context={"amount": notifications.fmt_money(body.amount), "shop": shop.shop_number,
+                 "date": notifications.fmt_date(dp.payment_date),
+                 "deposit_paid": notifications.fmt_money(paid_now),
+                 "deposit_left": notifications.fmt_money(max(0.0, deposit_required - paid_now))},
+    )
     db.commit()
     db.refresh(dp)
     return {

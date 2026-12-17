@@ -350,6 +350,9 @@ def create_receipt(
             "applied": float(amount - left), "advance": float(left),
         })
     made += settle(db, user_id, actor_id)
+    # WhatsApp receipt (queued now, sent after the caller commits).
+    from services import notifications
+    notifications.notify_receipt(db, receipt, actor_id)
     return receipt, made
 
 
@@ -377,6 +380,8 @@ def create_refund(db: Session, *, user_id: int, amount, payment_method: str,
             "receipt_no": receipt_no(refund.id), "kind": "refund", "user_id": user_id,
             "amount": float(amount), "payment_method": payment_method,
         })
+    from services import notifications
+    notifications.notify_receipt(db, refund, actor_id)
     return refund
 
 

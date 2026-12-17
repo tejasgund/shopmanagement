@@ -30,6 +30,9 @@ python-dotenv==1.0.1
 # (see scheduler/README.md), so the dependency is gone. Nothing in the
 # application schedules work any more.
 
+# Receipt PDFs for WhatsApp messages (pure Python, no system libraries)
+fpdf2==2.8.1
+
 # Payments (Razorpay Standard Checkout for tenant online payments)
 razorpay==2.0.1
 

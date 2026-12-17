@@ -109,6 +109,11 @@ def update_settings(
 
     if changed:
         write_audit(db, actor.id, "UPDATE", "app_settings", None, new_data=changed)
+    if changed.get("notify.enabled", {}).get("new") is True:
+        # Bills from before WhatsApp was switched on must never be announced
+        # by the cron catch-up - it starts counting from now.
+        from services import notifications
+        notifications.mark_enabled_now(db)
     db.commit()
     settings_service.invalidate_cache()
 
@@ -132,6 +137,8 @@ def reset_settings(
     # "Reset all" belongs to this app only - it must never silently wipe the
     # Scheduler app's configuration along with its own.
     q = q.filter(~AppSetting.key.like(f"{settings_service.SCHEDULER_PREFIX}%"))
+    # Same for the WhatsApp screen's settings (API key, numbers, switches).
+    q = q.filter(~AppSetting.key.like(f"{settings_service.NOTIFY_PREFIX}%"))
     rows = q.all()
     removed = [r.key for r in rows]
     for row in rows:

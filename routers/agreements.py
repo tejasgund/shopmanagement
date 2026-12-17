@@ -203,6 +203,13 @@ async def upload_agreement_document(
         "user_id": user_id, "shop_id": shop_id, "title": clean_title,
         "original_name": doc.original_name, "size_bytes": doc.size_bytes, "mime_type": mime,
     })
+    from services import notifications
+    _shop = db.get(Shop, shop_id)
+    notifications.notify(
+        db, "agreement_uploaded", user=db.get(User, user_id), related=("agreement", doc.id),
+        actor_id=current_user.id, dedupe=f"agreement_doc:{doc.id}",
+        context={"shop": _shop.shop_number if _shop else None, "title": clean_title or "Agreement"},
+    )
     db.commit()
     db.refresh(doc)
     return {

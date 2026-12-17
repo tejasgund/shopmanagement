@@ -22,6 +22,7 @@ from core.security import get_current_user, require_admin
 from models.schema import Meter, MeterReading, Shop, User, UserShop
 from schemas.api import ApproveReadingRequest, RejectReadingRequest, VerifyReadingRequest
 from services import meter as meter_service
+from services import notifications
 from services import photo_storage
 from services import settings as settings_service
 from services.audit import write_audit
@@ -32,6 +33,26 @@ from helpers.meter import _meter_error, _reading_to_dict, _readings_to_dicts
 logger = get_logger("app")
 
 router = APIRouter(tags=["Meter"])
+
+
+def _notify_reading_approved(db: Session, reading, meter, result: dict, actor_id: int) -> None:
+    """WhatsApp: the electricity bill (if one was raised) and 'reading approved'."""
+    from models.schema import Bill
+    tenant = db.get(User, reading.user_id)
+    if result.get("bill_created") and result.get("bill_id"):
+        bill = db.get(Bill, result["bill_id"])
+        if bill is not None:
+            notifications.notify_bill_created(db, bill, actor_id)
+    shop = db.get(Shop, reading.shop_id)
+    notifications.notify(
+        db, "reading_approved", user=tenant, related=("reading", reading.id), actor_id=actor_id,
+        dedupe=f"reading_approved:{reading.id}",
+        context={"shop": shop.shop_number if shop else None, "meter_no": meter.meter_number,
+                 "reading": notifications.fmt_money(result.get("approved_reading")),
+                 "units": notifications.fmt_money(result.get("units")),
+                 "amount": notifications.fmt_money(result.get("bill_amount") or 0),
+                 "month": notifications.month_label(reading.reading_date)},
+    )
 
 
 @router.get("/api/meter-readings/{id}/photo", tags=["Meter"])
@@ -496,6 +517,7 @@ def approve_meter_reading(
                 "amount": result["bill_amount"], "units": result["units"],
                 "unit_price": result.get("unit_price"),
             })
+        _notify_reading_approved(db, reading, meter, result, actor.id)
         db.commit()
     except MeterError as exc:
         db.rollback()
@@ -541,6 +563,17 @@ def reject_meter_reading(
         write_audit(db, actor.id, "REJECT", "meter_readings", reading.id,
                     old_data=old_state,
                     new_data={"status": "rejected", "rejection_reason": reading.rejection_reason})
+        tenant = db.get(User, reading.user_id)
+        meter = db.get(Meter, reading.meter_id)
+        shop = db.get(Shop, reading.shop_id)
+        notifications.notify(
+            db, "reading_rejected", user=tenant, related=("reading", reading.id), actor_id=actor.id,
+            dedupe=f"reading_rejected:{reading.id}",
+            context={"shop": shop.shop_number if shop else None,
+                     "meter_no": meter.meter_number if meter else "-",
+                     "reading": notifications.fmt_money(reading.customer_reading),
+                     "reason": reading.rejection_reason or "-"},
+        )
         db.commit()
     except MeterError as exc:
         db.rollback()

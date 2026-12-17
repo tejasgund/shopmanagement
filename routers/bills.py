@@ -24,6 +24,7 @@ from models.schema import Bill, Complex, Payment, Shop, User, UserShop
 from schemas.api import BillCreate, BillResponse, BillUpdate
 from services import settings as settings_service
 from services.audit import write_audit
+from services import notifications
 from services import receipts as receipt_service
 from services.receipts import ReceiptError
 from helpers.domain import _decimal_to_float, _reconcile_bill
@@ -136,6 +137,8 @@ def create_bill(
     write_audit(db, actor.id, "CREATE", "bills", bill.id, new_data={**body.model_dump(), "amount": float(amount)})
     # A tenant holding advance has this bill paid from it straight away.
     receipt_service.settle(db, bill.user_id, actor.id)
+    # WhatsApp "new bill" (queued; sent only after this commit succeeds).
+    notifications.notify_bill_created(db, bill, actor.id)
     db.commit()
     db.refresh(bill)
     return bill

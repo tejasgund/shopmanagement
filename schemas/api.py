@@ -114,6 +114,8 @@ class UserCreate(BaseModel):
     role:     Optional[str]  = Field("tenant", pattern="^(admin|tenant)$")
     rent_bill_date: Optional[int] = Field(None, ge=1, le=28)
     auto_rent_bill_enabled: bool = Field(False, description="If true, the nightly scheduler auto-generates this user's Rent bill on rent_bill_date each month.")
+    notify_enabled: bool = True
+    whatsapp_number: Optional[str] = Field(None, max_length=15)
 
 
 class UserUpdate(BaseModel):
@@ -125,6 +127,10 @@ class UserUpdate(BaseModel):
     is_active:Optional[bool]= None
     rent_bill_date: Optional[int] = Field(None, ge=1, le=28)
     auto_rent_bill_enabled: Optional[bool] = None
+    # WhatsApp: per-tenant on/off, and a number when it differs from `mobile`
+    # ("" clears it).
+    notify_enabled: Optional[bool] = None
+    whatsapp_number: Optional[str] = Field(None, max_length=15)
 
 
 class UserResponse(BaseModel):
@@ -136,6 +142,8 @@ class UserResponse(BaseModel):
     is_active: bool
     rent_bill_date: Optional[int]
     auto_rent_bill_enabled: bool
+    notify_enabled: bool = True
+    whatsapp_number: Optional[str] = None
     created_at:datetime
     updated_at:datetime
 

@@ -19,6 +19,7 @@ from core.logger import get_logger
 from core.security import require_tenant
 from models.schema import Meter, MeterReading, Shop, User
 from services import meter as meter_service
+from services import notifications
 from services import photo_storage
 from services import settings as settings_service
 from services.audit import write_audit
@@ -210,6 +211,13 @@ async def submit_meter_reading(
         "meter_id": meter.id, "customer_reading": float(current_value),
         "previous_reading": float(previous), "has_photo": bool(photo_key),
     })
+    _shop = db.get(Shop, meter.shop_id)
+    notifications.notify(
+        db, "admin_reading_submitted", related=("reading", reading.id),
+        dedupe=f"admin_reading:{reading.id}",
+        context={"tenant_name": current_user.name, "shop": _shop.shop_number if _shop else "-",
+                 "reading": notifications.fmt_money(current_value), "meter_no": meter.meter_number},
+    )
     db.commit()
     db.refresh(reading)
 

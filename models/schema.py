@@ -82,6 +82,11 @@ class User(Base):
     # Rent bill for this user on rent_bill_date every month (only for shops
     # currently assigned to them). Off by default - opt-in per user.
     auto_rent_bill_enabled = Column(Boolean, nullable=False, default=False)
+    # WhatsApp/SMS notifications (services/notifications.py). notify_enabled
+    # is the per-tenant opt-out; whatsapp_number overrides `mobile` when the
+    # tenant's WhatsApp is on a different number.
+    notify_enabled  = Column(Boolean, nullable=False, default=True)
+    whatsapp_number = Column(String(15), nullable=True)
     is_active     = Column(Boolean, nullable=False, default=True)
     created_at    = Column(DateTime, nullable=False, default=now_utc)
     updated_at    = Column(DateTime, nullable=False, default=now_utc, onupdate=now_utc)
@@ -341,6 +346,73 @@ class Payment(Base):
         # payment_date (GET /api/payments, dashboard "collections this
         # month", finance overview, ledger).
         Index("ix_payments_payment_date", "payment_date"),
+    )
+
+
+# ──────────────────────────────────────────────
+# notification_templates
+# Per-event WhatsApp/SMS configuration edited from the admin "WhatsApp"
+# screen. A row exists only once an admin has changed an event; until then
+# the defaults in services/notifications.EVENTS apply (same pattern as
+# app_settings). The approved template TEXT lives at Meta/Fast2SMS - this row
+# only says which approved template to use and what goes into {{1}}, {{2}}...
+# ──────────────────────────────────────────────
+class NotificationTemplate(Base):
+    __tablename__ = "notification_templates"
+
+    id               = Column(Integer, primary_key=True, autoincrement=True)
+    event_key        = Column(String(50), nullable=False, unique=True)
+    enabled          = Column(Boolean, nullable=False, default=False)
+    wa_template_name = Column(String(120), nullable=True)
+    wa_language      = Column(String(20), nullable=True)
+    wa_variables     = Column(Text, nullable=True)       # JSON list of field keys, in {{n}} order
+    wa_template_text = Column(Text, nullable=True)       # approved body, cached for preview
+    attach_pdf       = Column(Boolean, nullable=False, default=False)
+    sms_message_id   = Column(String(40), nullable=True) # DLT "Message ID" (future)
+    sms_variables    = Column(Text, nullable=True)       # JSON list for {#var#} order
+    options          = Column(Text, nullable=True)       # JSON: timing etc.
+    updated_by       = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    updated_at       = Column(DateTime, nullable=False, default=now_utc, onupdate=now_utc)
+
+
+# ──────────────────────────────────────────────
+# notification_log
+# One row per message we decided to send (or decided NOT to send, with the
+# reason - status "skipped"), so the admin can always answer "did the tenant
+# get it?". dedupe_key is UNIQUE: the same reminder for the same bill/day can
+# never be queued twice, whichever worker or cron run tries.
+# ──────────────────────────────────────────────
+class NotificationLog(Base):
+    __tablename__ = "notification_log"
+
+    id                  = Column(Integer, primary_key=True, autoincrement=True)
+    event_key           = Column(String(50), nullable=False, index=True)
+    channel             = Column(String(10), nullable=False, default="whatsapp")   # whatsapp | sms
+    user_id             = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    to_number           = Column(String(15), nullable=True)
+    intended_number     = Column(String(15), nullable=True)   # real number when test mode redirected it
+    template_name       = Column(String(120), nullable=True)
+    variables           = Column(Text, nullable=True)          # JSON list, in send order
+    context             = Column(Text, nullable=True)          # JSON: all field values (for preview/resend)
+    related_type        = Column(String(30), nullable=True)    # bill | receipt | reading | ...
+    related_id          = Column(Integer, nullable=True)
+    status              = Column(String(20), nullable=False, default="queued", index=True)
+    # queued | sending | sent | delivered | read | failed | skipped
+    error               = Column(Text, nullable=True)
+    provider_request_id = Column(String(80), nullable=True, index=True)
+    dedupe_key          = Column(String(190), nullable=False, unique=True)
+    attempts            = Column(Integer, nullable=False, default=0)
+    retriable           = Column(Boolean, nullable=False, default=False)  # failed on network/5xx: runner retries
+    test_mode           = Column(Boolean, nullable=False, default=False)
+    manual              = Column(Boolean, nullable=False, default=False)
+    send_after          = Column(DateTime, nullable=False, default=now_utc)
+    created_by          = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at          = Column(DateTime, nullable=False, default=now_utc, index=True)
+    sent_at             = Column(DateTime, nullable=True)
+    updated_at          = Column(DateTime, nullable=False, default=now_utc, onupdate=now_utc)
+
+    __table_args__ = (
+        Index("ix_notification_log_status_after", "status", "send_after"),
     )
 
 

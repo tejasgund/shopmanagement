@@ -39,6 +39,13 @@ def create_user(
 
     password_hash = bcrypt.hashpw(body.password.encode(), bcrypt.gensalt()).decode()
 
+    wa_number = None
+    if (body.whatsapp_number or "").strip():
+        from services.notifications import normalize_number
+        wa_number = normalize_number(body.whatsapp_number)
+        if not wa_number:
+            raise HTTPException(400, detail="WhatsApp number must be a 10-digit Indian mobile number")
+
     obj = User(
         name                   = body.name,
         mobile                 = body.mobile,
@@ -47,6 +54,8 @@ def create_user(
         role                   = body.role or "tenant",
         rent_bill_date         = body.rent_bill_date,
         auto_rent_bill_enabled = body.auto_rent_bill_enabled,
+        notify_enabled         = body.notify_enabled,
+        whatsapp_number        = wa_number,
         is_active              = True,
     )
     db.add(obj)
@@ -90,6 +99,18 @@ def update_user(
     was_active = obj.is_active
 
     update_data = body.model_dump(exclude_unset=True)
+    if "whatsapp_number" in update_data:
+        raw = (update_data["whatsapp_number"] or "").strip()
+        if raw:
+            from services.notifications import normalize_number
+            norm = normalize_number(raw)
+            if not norm:
+                raise HTTPException(400, detail="WhatsApp number must be a 10-digit Indian mobile number")
+            update_data["whatsapp_number"] = norm
+        else:
+            update_data["whatsapp_number"] = None
+    if "notify_enabled" in update_data and update_data["notify_enabled"] is None:
+        update_data.pop("notify_enabled")
     if "password" in update_data:
         obj.password_hash = bcrypt.hashpw(update_data.pop("password").encode(), bcrypt.gensalt()).decode()
 
@@ -255,6 +276,12 @@ def assign_shops_to_user(
     write_audit(db, actor.id, "ASSIGN_SHOPS", "user_shops", user_id,
                 old_data={"reassigned_from": reassigned_from} if reassigned_from else None,
                 new_data={"user_id": user_id, "shop_ids": assigned})
+    if assigned:
+        # Once per tenant ever (dedupe key), when their first shop arrives.
+        from services import notifications
+        db.flush()
+        notifications.notify(db, "welcome", user=db.get(User, user_id), actor_id=actor.id,
+                             dedupe=f"welcome:{user_id}")
     db.commit()
     return {
         "success": True,
