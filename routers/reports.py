@@ -33,6 +33,12 @@ from helpers.domain import _decimal_to_float, _shop_owner_map
 router = APIRouter(tags=["Reports"])
 
 
+def _net_billed(b) -> float:
+    """What a bill finally asked for: its amount less any online-payment
+    discount it earned - so billed minus collected still equals pending."""
+    return _decimal_to_float(b.amount) - _decimal_to_float(getattr(b, "discount_amount", 0) or 0)
+
+
 @router.get("/api/reports/summary", tags=["Reports"])
 def reports_summary(
     start_date: Optional[datetime] = None,
@@ -60,7 +66,7 @@ def reports_summary(
         bill_q = bill_q.filter(Bill.bill_date <= end_date)
     bills_in_range = bill_q.all()
 
-    total_billed = sum(_decimal_to_float(b.amount) for b in bills_in_range)
+    total_billed = sum(_net_billed(b) for b in bills_in_range)
     total_pending_in_range = sum(_decimal_to_float(b.pending_amount) for b in bills_in_range)
 
     # ── Payments received in range (this is the actual "collections" figure) ──
@@ -432,7 +438,7 @@ def report_user_wise(
         if not bills and not shops_list:
             continue
 
-        total_billed = sum(_decimal_to_float(b.amount) for b in bills)
+        total_billed = sum(_net_billed(b) for b in bills)
         total_collected = sum(_decimal_to_float(b.paid_amount) for b in bills)
         total_pending = sum(_decimal_to_float(b.pending_amount) for b in bills)
 
@@ -484,7 +490,7 @@ def report_business_overview(
         bill_q = bill_q.filter(Bill.bill_date <= end_date)
     bills_in_range = bill_q.all()
 
-    total_billed = sum(_decimal_to_float(b.amount) for b in bills_in_range)
+    total_billed = sum(_net_billed(b) for b in bills_in_range)
     total_collected_of_range_bills = sum(_decimal_to_float(b.paid_amount) for b in bills_in_range)
     collection_efficiency_percent = round((total_collected_of_range_bills / total_billed) * 100, 1) if total_billed else 0.0
 
@@ -532,7 +538,7 @@ def report_business_overview(
         s = shops.get(b.shop_id)
         if not s or s.complex_id not in by_complex:
             continue
-        by_complex[s.complex_id]["billed"] += _decimal_to_float(b.amount)
+        by_complex[s.complex_id]["billed"] += _net_billed(b)
         by_complex[s.complex_id]["collected"] += _decimal_to_float(b.paid_amount)
 
     complex_performance = []
@@ -585,7 +591,7 @@ def report_business_overview(
         m_end = datetime(m_end_year, m_end_month, 1, tzinfo=timezone.utc)
 
         m_bill_q = _bills_query(db.query(Bill)).filter(Bill.bill_date >= m_start, Bill.bill_date < m_end)
-        m_billed = sum(_decimal_to_float(b.amount) for b in m_bill_q.all())
+        m_billed = sum(_net_billed(b) for b in m_bill_q.all())
 
         m_pay_q = db.query(Payment).filter(Payment.payment_date >= m_start, Payment.payment_date < m_end)
         if complex_id is not None:
@@ -746,7 +752,7 @@ def finance_overview(
         bill_q = bill_q.filter(text("YEAR(bills.bill_date) = :y")).params(y=year)
 
     rent_bills = bill_q.filter(Bill.bill_type == "Rent").all()
-    total_rent_billed = sum(_decimal_to_float(b.amount) for b in rent_bills)
+    total_rent_billed = sum(_net_billed(b) for b in rent_bills)
     total_rent_collected = sum(_decimal_to_float(b.paid_amount) for b in rent_bills)
     total_rent_pending = sum(_decimal_to_float(b.pending_amount) for b in rent_bills)
 

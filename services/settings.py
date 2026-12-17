@@ -347,6 +347,29 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
                 "other settings to keep it unchanged.",
     },
 
+    # ── Online payment discount (services/discount.py) ─────────────────
+    # Rent only, paid online (Razorpay) in full on or before the due date.
+    # Per-tenant opt-out is on the user (online_discount_enabled).
+    "discount.enabled": {
+        "value": False, "type": "bool", "category": "Online payment discount",
+        "label": "Give a discount when rent is paid online",
+        "help": "When on, tenants who pay their whole rent online on or before the due "
+                "date pay less. Turn off any time - discounts already given stay. "
+                "Needs online payments (Razorpay) switched on.",
+    },
+    "discount.type": {
+        "value": "percent", "type": "str", "category": "Online payment discount",
+        "label": "Discount type",
+        "help": "percent = a percentage of the rent; fixed = a fixed amount off each rent bill.",
+        "options": [["percent", "Percentage of rent (%)"], ["fixed", "Fixed amount (₹)"]],
+    },
+    "discount.value": {
+        "value": 0.0, "type": "float", "category": "Online payment discount",
+        "label": "Discount value",
+        "help": "For percent: e.g. 2 means 2% of the rent (max 50). For fixed: rupees off "
+                "each rent bill. 0 = no discount.",
+    },
+
     # ── WhatsApp / SMS notifications (Fast2SMS) ─────────────────────────
     # Edited on the admin "WhatsApp" screen (routers/notifications.py), not
     # the general Settings page - see describe_for(). Per-event switches and
@@ -583,6 +606,7 @@ def describe() -> list:
             "type": spec["type"],
             "category": spec["category"],
             "default": spec["value"],
+            **({"options": spec["options"]} if spec.get("options") else {}),
         }
         for key, spec in DEFAULTS.items()
     ]
@@ -649,6 +673,19 @@ def _validate(values: Dict[str, Any], current: Optional[Dict[str, Any]] = None) 
     pair, and the incoming half still has to make sense against the stored
     other half rather than passing simply because it wasn't in this batch.
     """
+    if "discount.type" in values and str(values["discount.type"]).strip().lower() not in ("percent", "fixed"):
+        raise ValueError("Discount type must be 'percent' or 'fixed'")
+    if "discount.value" in values or "discount.type" in values:
+        merged = dict(current or {})
+        merged.update(values)
+        dval = float(merged.get("discount.value", DEFAULTS["discount.value"]["value"]) or 0)
+        dtype = str(merged.get("discount.type", DEFAULTS["discount.type"]["value"])).strip().lower()
+        if dval < 0:
+            raise ValueError("Discount value cannot be negative")
+        if dtype == "percent" and dval > 50:
+            raise ValueError("A percentage discount can be at most 50%")
+        if dtype == "fixed" and dval > 1000000:
+            raise ValueError("Fixed discount is too large")
     if "meter.photo_max_mb" in values and not (1 <= values["meter.photo_max_mb"] <= 50):
         raise ValueError("Max photo size must be between 1 and 50 MB")
     if "agreement.max_mb" in values and not (1 <= int(values["agreement.max_mb"]) <= 50):

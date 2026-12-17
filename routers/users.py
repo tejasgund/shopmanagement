@@ -55,6 +55,7 @@ def create_user(
         rent_bill_date         = body.rent_bill_date,
         auto_rent_bill_enabled = body.auto_rent_bill_enabled,
         notify_enabled         = body.notify_enabled,
+        online_discount_enabled = body.online_discount_enabled,
         whatsapp_number        = wa_number,
         is_active              = True,
     )
@@ -111,6 +112,8 @@ def update_user(
             update_data["whatsapp_number"] = None
     if "notify_enabled" in update_data and update_data["notify_enabled"] is None:
         update_data.pop("notify_enabled")
+    if "online_discount_enabled" in update_data and update_data["online_discount_enabled"] is None:
+        update_data.pop("online_discount_enabled")
     if "password" in update_data:
         obj.password_hash = bcrypt.hashpw(update_data.pop("password").encode(), bcrypt.gensalt()).decode()
 

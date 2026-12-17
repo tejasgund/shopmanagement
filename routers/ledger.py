@@ -18,6 +18,12 @@ from helpers.domain import _decimal_to_float
 router = APIRouter()
 
 
+def _net_billed(b) -> float:
+    """What a bill finally asked for: its amount less any online-payment
+    discount it earned - so billed minus collected still equals pending."""
+    return _decimal_to_float(b.amount) - _decimal_to_float(getattr(b, "discount_amount", 0) or 0)
+
+
 @router.get("/api/ledger/monthly", tags=["Ledger"])
 def monthly_ledger(
     user_id: int,
@@ -51,7 +57,7 @@ def _get_monthly_ledger_data(user_id: int, year: int, db: Session) -> dict:
     for bill in bills:
         month = bill.bill_date.month
         monthly_data[month]["bills"].append(bill)
-        monthly_data[month]["billed"] += _decimal_to_float(bill.amount)
+        monthly_data[month]["billed"] += _net_billed(bill)
         monthly_data[month]["remaining"] += _decimal_to_float(bill.pending_amount)
 
     for payment in payments:

@@ -226,18 +226,30 @@ def _finalize_paid_razorpay_order(
     # were settled some other way in the meantime, the rest is kept as the
     # tenant's advance (and used on their next bills) - verified money is
     # never dropped and no bill is ever overpaid.
+    from services import discount as discount_service
     from services import receipts as receipt_service
+    discounts = discount_service.load(getattr(order_row, "discounts", None))
     allocations = None
     if order_row.bill_id is not None:
         bill = db.query(Bill).filter(Bill.id == order_row.bill_id).with_for_update().first()
         if bill is not None and bill.user_id == order_row.user_id:
             allocations = [(bill.id, order_row.amount)]
+    elif discounts:
+        # Whole-balance payment with a discount: pay each bill exactly what it
+        # owes less its promised discount (oldest first, as usual), so the
+        # money lands where the discounted total was worked out. Anything
+        # left over becomes advance as normal.
+        allocations = []
+        for b in receipt_service._unpaid_bills(db, order_row.user_id):
+            want = Decimal(str(_decimal_to_float(b.pending_amount))) - discounts.get(b.id, Decimal("0"))
+            if want > 0:
+                allocations.append((b.id, want))
     receipt, payments = receipt_service.create_receipt(
         db, user_id=order_row.user_id, amount=order_row.amount, payment_method="Razorpay",
         received_date=datetime.now(timezone.utc),
         remarks=f"Razorpay payment {razorpay_payment_id}",
         actor_id=actor_id, source="online", allocations=allocations,
-        razorpay_payment_id=razorpay_payment_id,
+        razorpay_payment_id=razorpay_payment_id, discounts=discounts or None,
     )
     for p in payments:
         p.razorpay_order_id = order_row.razorpay_order_id

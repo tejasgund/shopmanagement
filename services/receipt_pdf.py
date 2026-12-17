@@ -76,6 +76,13 @@ def build_receipt_pdf(db: Session, receipt: Receipt) -> bytes:
             pdf.cell(28, 6, _latin(month))
             pdf.cell(62, 6, _latin(f"{line['bill_type']} #{line['bill_id']}"))
             pdf.cell(0, 6, _latin(_money(line["amount"])), align="R", new_x="LMARGIN", new_y="NEXT")
+            if line.get("discount"):
+                pdf.set_font("Helvetica", "I", 8)
+                pdf.cell(28, 5, "")
+                pdf.cell(62, 5, _latin(f"Online payment discount on #{line['bill_id']}"))
+                pdf.cell(0, 5, _latin(f"({_money(line['discount'])} off, not charged)"), align="R",
+                         new_x="LMARGIN", new_y="NEXT")
+                pdf.set_font("Helvetica", "", 9)
         if d["advance_left"] > 0:
             pdf.cell(28, 6, "")
             pdf.cell(62, 6, "Kept as advance")

@@ -55,14 +55,33 @@ def _shop_to_response(shop: Shop, owner_map: dict) -> ShopResponse:
 
 def bill_payable(bill: Bill) -> float:
     """
-    What is actually owed on a bill: the original amount plus any late penalty.
+    What is actually owed on a bill: the original amount plus any late penalty,
+    minus any online-payment discount it earned.
 
-    `bill.amount` is deliberately never touched by the penalty task, so it
-    always answers "what was this bill for". This function answers the
-    different question "what must be paid", and is the only place the two are
-    added together.
+    `bill.amount` is deliberately never touched by the penalty task or the
+    discount, so it always answers "what was this bill for". This function
+    answers the different question "what must be paid", and is the only place
+    they are combined.
     """
-    return _decimal_to_float(bill.amount) + _decimal_to_float(bill.penalty_amount)
+    return max(0.0, _decimal_to_float(bill.amount) + _decimal_to_float(bill.penalty_amount)
+               - _decimal_to_float(getattr(bill, "discount_amount", 0) or 0))
+
+
+def _discount_still_earned(bill: Bill) -> bool:
+    """
+    An online discount stays only while the online payment that earned it is
+    still on the bill and the bill is still fully paid. Deleting or shrinking
+    that payment, or a refund that takes money back off the bill, therefore
+    removes the discount instead of leaving the tenant owing a wrong amount.
+    """
+    ref = getattr(bill, "discount_ref", None)
+    if not ref:
+        return False
+    if not any(getattr(p, "razorpay_payment_id", None) == ref and _decimal_to_float(p.amount) > 0
+               for p in bill.payments):
+        return False
+    total_paid = sum(_decimal_to_float(p.amount) for p in bill.payments)
+    return total_paid + 0.005 >= bill_payable(bill)
 
 
 def _reconcile_bill(bill: Bill):
@@ -74,6 +93,9 @@ def _reconcile_bill(bill: Bill):
     auto-allocate, Razorpay) to charge it without any of them changing: they
     all end up back in this function.
     """
+    if _decimal_to_float(getattr(bill, "discount_amount", 0) or 0) > 0 and not _discount_still_earned(bill):
+        bill.discount_amount = Decimal("0")
+        bill.discount_ref = None
     total_paid = sum(_decimal_to_float(p.amount) for p in bill.payments)
     payable    = bill_payable(bill)
     bill.paid_amount    = Decimal(str(total_paid))

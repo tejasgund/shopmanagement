@@ -27,7 +27,7 @@ from services.audit import write_audit
 from services import notifications
 from services import receipts as receipt_service
 from services.receipts import ReceiptError
-from helpers.domain import _decimal_to_float, _reconcile_bill
+from helpers.domain import _decimal_to_float, _reconcile_bill, bill_payable
 
 
 router = APIRouter(tags=["Bill"])
@@ -219,7 +219,7 @@ def update_bill(
         db.flush()
         db.refresh(bill)
         receipt_service.release_from_bill(
-            db, bill, Decimal(str(_decimal_to_float(bill.amount) + _decimal_to_float(bill.penalty_amount))),
+            db, bill, Decimal(str(bill_payable(bill))),
             actor.id,
         )
         db.refresh(bill)

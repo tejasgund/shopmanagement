@@ -41,6 +41,7 @@ from models.schema import Bill, RazorpayOrder, User
 from schemas.api import (
     PaymentResponse, RazorpayCreateOrderRequest, RazorpayCreateOrderResponse, RazorpayVerifyRequest,
 )
+from services import discount as discount_service
 from services import settings as settings_service
 from services.audit import write_audit
 from services.razorpay import (
@@ -88,13 +89,23 @@ def create_razorpay_order(
         pending = Decimal(str(_decimal_to_float(bill.pending_amount))).quantize(Decimal("0.01"))
         if pending <= 0:
             raise HTTPException(400, detail="This bill is already fully paid.")
+        offer = discount_service.offer_for_bills([bill], current_user, cfg)
     else:
         pending = _tenant_total_pending(db, current_user.id)
         if pending <= 0:
             raise HTTPException(400, detail="You have no pending bills to pay.")
+        offer = discount_service.offer_for_bills(
+            db.query(Bill).filter(Bill.user_id == current_user.id,
+                                  Bill.status.in_(["pending", "partial"])).all(),
+            current_user, cfg,
+        )
 
+    # Online discount: only when paying everything that is asked for here
+    # (the full bill, or the full balance) - see services/discount.py.
+    total_discount = sum(offer.values(), Decimal("0"))
+    discounted = pending - total_discount
     if body.amount is None:
-        charge = pending
+        charge = discounted
     else:
         charge = Decimal(str(body.amount)).quantize(Decimal("0.01"))
         if charge <= 0:
@@ -103,6 +114,8 @@ def create_razorpay_order(
             raise HTTPException(
                 400, detail=f"Amount cannot exceed the pending balance of {float(pending)}.",
             )
+    if not offer or charge != discounted:
+        offer, total_discount = {}, Decimal("0")
 
     amount_paise = int(charge * 100)
     if amount_paise < 100:
@@ -150,11 +163,13 @@ def create_razorpay_order(
     order_row = RazorpayOrder(
         razorpay_order_id=order["id"], bill_id=(bill.id if bill else None), user_id=current_user.id,
         amount=charge, currency="INR", status="created",
+        discounts=discount_service.dump(offer),
     )
     db.add(order_row)
     db.flush()
     write_audit(db, current_user.id, "CREATE", "razorpay_orders", order_row.id, new_data={
         "bill_id": bill.id if bill else None, "amount": float(charge), "razorpay_order_id": order["id"],
+        "online_discount": float(total_discount),
     })
     db.commit()
 
@@ -162,7 +177,25 @@ def create_razorpay_order(
     return RazorpayCreateOrderResponse(
         order_id=order["id"], amount=amount_paise, currency="INR",
         key_id=key_id, bill_id=(bill.id if bill else None),
+        discount=float(total_discount), original_amount=float(charge + total_discount),
     )
+
+
+@router.get("/api/tenant/payments/discount-offer", tags=["Tenant"])
+def tenant_discount_offer(
+    db:           Session = Depends(get_db),
+    current_user: User    = Depends(require_tenant),
+):
+    """
+    The online-payment discount this tenant can get right now: which unpaid
+    rent bills qualify, how much off each, and the totals - so the portal can
+    show the discounted amount BEFORE the tenant starts paying. The same
+    rules decide the real charge in create-order.
+    """
+    cfg = settings_service.get_all(db)
+    out = discount_service.tenant_offer(db, current_user, cfg)
+    out["online_payments"] = bool(cfg.get("payment.razorpay_enabled"))
+    return out
 
 
 @router.post("/api/tenant/payments/razorpay/verify", tags=["Tenant"])

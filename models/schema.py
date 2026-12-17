@@ -87,6 +87,9 @@ class User(Base):
     # tenant's WhatsApp is on a different number.
     notify_enabled  = Column(Boolean, nullable=False, default=True)
     whatsapp_number = Column(String(15), nullable=True)
+    # Online rent discount (services/discount.py): per-tenant switch, on by
+    # default; the global on/off and amount live in Settings.
+    online_discount_enabled = Column(Boolean, nullable=False, default=True)
     is_active     = Column(Boolean, nullable=False, default=True)
     created_at    = Column(DateTime, nullable=False, default=now_utc)
     updated_at    = Column(DateTime, nullable=False, default=now_utc, onupdate=now_utc)
@@ -259,6 +262,15 @@ class Bill(Base):
     # admin's manual bill creation (routers/bills.py) - the two places a Rent
     # bill can come into existence.
     rent_period = Column(String(20), nullable=True, index=True)
+
+    # ── Online payment discount (services/discount.py) ────────────────────
+    # Reduces what is owed: payable = amount + penalty_amount - discount_amount
+    # (domain_helpers.bill_payable). Only ever set when an ONLINE (Razorpay)
+    # payment pays the whole rent on time; discount_ref holds that Razorpay
+    # payment id. If that payment is later removed or shrunk so the bill is no
+    # longer fully paid by it, _reconcile_bill drops the discount again.
+    discount_amount = Column(Numeric(12, 2), nullable=False, default=0)
+    discount_ref    = Column(String(64), nullable=True)
 
     # ── Late fee as its own bill ──────────────────────────────────────────
     # Set on a Penalty bill, pointing at the bill the fee is for. NULL on
@@ -477,6 +489,9 @@ class RazorpayOrder(Base):
     status           = Column(Enum("created", "paid", "failed", name="razorpay_order_status"),
                               nullable=False, default="created", index=True)
     payment_id       = Column(Integer, ForeignKey("payments.id", ondelete="SET NULL"), nullable=True)
+    # JSON list [{"bill_id": 12, "discount": "240.00"}] - the online discount
+    # promised when the order was created; applied only once it is paid.
+    discounts        = Column(Text, nullable=True)
     created_at       = Column(DateTime, nullable=False, default=now_utc)
     updated_at       = Column(DateTime, nullable=False, default=now_utc, onupdate=now_utc)
 

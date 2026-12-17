@@ -96,6 +96,7 @@ def _bill_dict(bill: Bill, electricity_label: str, today: date) -> dict:
         "description": bill.description,
         "amount": _r(_decimal_to_float(bill.amount)),
         "payable": _r(bill_payable(bill)),
+        "discount": _r(_decimal_to_float(bill.discount_amount)),
         "paid": _r(_decimal_to_float(bill.paid_amount)),
         "pending": _r(_decimal_to_float(bill.pending_amount)),
         "bill_date": bill.bill_date.isoformat() if bill.bill_date else None,
@@ -223,7 +224,7 @@ def finance_register(
             "is_current": key in current,
             "agreement_end_date": a.agreement_end_date.isoformat() if a and a.agreement_end_date else None,
             "rent": 0.0, "electricity": 0.0, "late_fee": 0.0, "other": 0.0,
-            "billed": 0.0, "paid": 0.0, "due": 0.0,
+            "billed": 0.0, "paid": 0.0, "due": 0.0, "discount": 0.0,
             "older_due": 0.0, "older_unpaid_bills": 0,
             "received_in_month": 0.0,
             "overdue": False,
@@ -240,6 +241,7 @@ def finance_register(
         row["billed"] += d["payable"]
         row["paid"] += d["paid"]
         row["due"] += d["pending"]
+        row["discount"] += d["discount"]
         row["overdue"] = row["overdue"] or d["overdue"]
         row["bills"].append(d)
 
@@ -261,7 +263,7 @@ def finance_register(
     out = []
     for row in rows.values():
         for k in ("rent", "electricity", "late_fee", "other", "billed", "paid", "due",
-                  "older_due", "received_in_month"):
+                  "discount", "older_due", "received_in_month"):
             row[k] = _r(row[k])
         row["total_owed"] = _r(row["due"] + row["older_due"])
         row["status"] = _status(row["billed"], row["paid"], row["due"])
@@ -310,6 +312,7 @@ def finance_register(
         "billed": total("billed"),
         "paid": total("paid"),
         "due": total("due"),
+        "discount": total("discount"),
         "received_in_month": _r(received_cash),
         "refunded_in_month": _r(refunded_cash),
         "receipts_in_month": sum(1 for x in month_receipts if x.kind == "receipt"),
@@ -419,6 +422,7 @@ def finance_tenant_ledger(
         months.append({
             "month": m,
             "billed": _r(billed), "paid": _r(paid), "due": _r(due),
+            "discount": _r(sum(_decimal_to_float(b.discount_amount) for b in mb)),
             "received": _r(received),
             "refunded": _r(refunded),
             "balance_end": _r(balance_end),

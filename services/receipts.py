@@ -300,9 +300,15 @@ def create_receipt(
     actor_id: Optional[int] = None, source: str = "manual",
     allocations: Optional[List[Tuple[int, Decimal]]] = None,
     shop_id: Optional[int] = None, razorpay_payment_id: Optional[str] = None,
+    discounts: Optional[Dict[int, Decimal]] = None,
 ) -> Tuple[Receipt, List[Payment]]:
     """
     Record money received and apply it.
+
+    discounts={bill_id: amount} (online payments only, see services/discount)
+    -> after the money is on the bills, each listed bill this receipt has now
+       paid in full except for the discount gets that discount. Done before
+       any advance is used, so advance never pays a discounted amount.
 
     allocations=None  -> automatic: oldest unpaid bills first (shop_id's first).
     allocations=[...] -> exactly these (bill_id, amount) slices, each capped at
@@ -342,6 +348,15 @@ def create_receipt(
                 continue
             made.append(_add_slice(db, bill, receipt, want, actor_id))
             left -= want
+
+    if discounts:
+        from services import discount as discount_service
+        earned = discount_service.apply_earned(db, receipt, discounts)
+        if earned and actor_id is not None:
+            write_audit(db, actor_id, "UPDATE", "bills", earned[0], new_data={
+                "online_discount": {str(b): float(discounts[b]) for b in earned},
+                "receipt_no": receipt_no(receipt.id),
+            })
 
     if actor_id is not None:
         write_audit(db, actor_id, "CREATE", "receipts", receipt.id, new_data={
@@ -626,6 +641,9 @@ def receipt_dict(db: Session, r: Receipt, bal: Optional[dict] = None, with_lines
                 "bill_date": b.bill_date.isoformat() if b.bill_date else None,
                 "period": b.bill_date.strftime("%Y-%m") if b.bill_date else None,
                 "amount": float(D(p.amount)),
+                # Online discount this receipt earned on the bill (not money).
+                "discount": float(D(b.discount_amount)) if (
+                    r.razorpay_payment_id and b.discount_ref == r.razorpay_payment_id) else 0.0,
             })
     elif r.kind == "receipt":
         applied = _receipt_allocated(db, [r.id]).get(r.id, ZERO)

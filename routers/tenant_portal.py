@@ -22,6 +22,7 @@ from core.database import get_db
 from core.security import require_tenant
 from models.schema import Bill, Complex, DepositPayment, Meter, MeterReading, Payment, Shop, User, UserShop
 from schemas.api import UserResponse
+from services import discount as discount_service
 from services import meter as meter_service
 from services import settings as settings_service
 from services.razorpay import _razorpay_public_config
@@ -91,6 +92,7 @@ def tenant_bills(
             "amount":         _decimal_to_float(b.amount),
             "paid_amount":    _decimal_to_float(b.paid_amount),
             "pending_amount": _decimal_to_float(b.pending_amount),
+            "discount_amount": _decimal_to_float(b.discount_amount),
             "bill_date":      b.bill_date,
             "due_date":       b.due_date,
             "status":         b.status,
@@ -224,6 +226,7 @@ def tenant_home(
             "amount": _decimal_to_float(b.amount),
             "paid_amount": _decimal_to_float(b.paid_amount),
             "pending_amount": _decimal_to_float(b.pending_amount),
+            "discount_amount": _decimal_to_float(b.discount_amount),
             "bill_date": b.bill_date, "due_date": b.due_date, "status": b.status,
             "parent_bill_id": b.parent_bill_id,
             "late_fee": bill_links[b.id]["late_fee"],
@@ -319,6 +322,8 @@ def tenant_home(
         # One entry per amount the tenant handed over (or got back as a
         # refund), each with its month-by-month split - the "I paid" screen.
         "receipts": _tenant_receipts(db, current_user.id),
+        # Online rent discount the tenant can get right now (services/discount.py).
+        "discount_offer": discount_service.tenant_offer(db, current_user, cfg) if razorpay_enabled else None,
         "settings": {
             "app_name": cfg.get("app.name"),
             "currency_symbol": cfg.get("app.currency_symbol"),

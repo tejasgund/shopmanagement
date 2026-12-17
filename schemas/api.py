@@ -116,6 +116,7 @@ class UserCreate(BaseModel):
     auto_rent_bill_enabled: bool = Field(False, description="If true, the nightly scheduler auto-generates this user's Rent bill on rent_bill_date each month.")
     notify_enabled: bool = True
     whatsapp_number: Optional[str] = Field(None, max_length=15)
+    online_discount_enabled: bool = True
 
 
 class UserUpdate(BaseModel):
@@ -131,6 +132,8 @@ class UserUpdate(BaseModel):
     # ("" clears it).
     notify_enabled: Optional[bool] = None
     whatsapp_number: Optional[str] = Field(None, max_length=15)
+    # Online rent discount for this tenant (when the discount is switched on).
+    online_discount_enabled: Optional[bool] = None
 
 
 class UserResponse(BaseModel):
@@ -144,6 +147,7 @@ class UserResponse(BaseModel):
     auto_rent_bill_enabled: bool
     notify_enabled: bool = True
     whatsapp_number: Optional[str] = None
+    online_discount_enabled: bool = True
     created_at:datetime
     updated_at:datetime
 
@@ -217,17 +221,21 @@ class BillResponse(BaseModel):
     # uses to make a second rent bill for the same month impossible.
     rent_period:             Optional[str] = None
 
+    # Online-payment discount this bill earned (services/discount.py).
+    discount_amount:         Optional[float] = 0.0
+
     @computed_field
     @property
     def total_payable(self) -> float:
         """
-        What must actually be paid: the original bill plus any late fee.
+        What must actually be paid: the original bill plus any late fee,
+        minus any online-payment discount it earned.
 
         Computed here rather than in each caller so the admin screen, the
         tenant portal and any future consumer cannot disagree about it -
         the same reason helpers/domain.bill_payable exists server-side.
         """
-        return round(self.amount + self.penalty_amount, 2)
+        return round(max(0.0, self.amount + self.penalty_amount - (self.discount_amount or 0.0)), 2)
 
     class Config:
         from_attributes = True
@@ -365,6 +373,10 @@ class RazorpayCreateOrderResponse(BaseModel):
     currency: str
     key_id:   str
     bill_id:  Optional[int]   # None when this order pays across all bills
+    # Online rent discount included in this order (rupees; 0 when none) and
+    # what it would have cost without it.
+    discount: float = 0.0
+    original_amount: Optional[float] = None
 
 
 class RazorpayVerifyRequest(BaseModel):
