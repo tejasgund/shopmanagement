@@ -18,6 +18,7 @@ Requires: pymysql   (pip install pymysql)
 ──────────────────────────────────────────────────────────────────────────────
 THE CALCULATION
 
+
     chargeable days = days between (due date + grace) and the as-of date
     penalty         = original bill amount x rate% x chargeable days
     capped at the configured maximum, if one is set
