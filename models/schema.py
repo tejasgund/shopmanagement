@@ -209,6 +209,10 @@ class AgreementDocument(Base):
     title         = Column(String(150), nullable=True)
     original_name = Column(String(255), nullable=True)    # display only, never used as a path
     file_path     = Column(String(500), nullable=False)    # storage key we generated
+    # Where the file is: NULL / "local" = server disk, "s3" = the S3 bucket
+    # (services/file_storage.py). Recorded per file so storage can be
+    # switched at any time without losing track of older files.
+    storage       = Column(String(10), nullable=True)
     mime_type     = Column(String(100), nullable=False)
     size_bytes    = Column(Integer,     nullable=False, default=0)
     uploaded_by   = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
@@ -719,6 +723,7 @@ class MeterReading(Base):
     # The evidence photo (stored on disk, served only through an authorised
     # endpoint - the path is never exposed directly to the browser).
     photo_path         = Column(String(400), nullable=True)
+    photo_storage      = Column(String(10), nullable=True)   # NULL/"local" = disk, "s3" (services/file_storage.py)
     photo_original_name = Column(String(255), nullable=True)
     photo_size_bytes   = Column(Integer, nullable=True)
     photo_mime         = Column(String(80), nullable=True)

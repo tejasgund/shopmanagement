@@ -85,6 +85,7 @@ from routers.shops import router as shops_router
 from routers.tenant_meters import router as tenant_meters_router
 from routers.tenant_portal import router as tenant_portal_router
 from routers.inbox import router as inbox_router
+from routers.storage import router as storage_router
 from routers.users import router as users_router
 
 # ──────────────────────────────────────────────
@@ -196,6 +197,7 @@ app.include_router(finance_router)
 app.include_router(receipts_router)
 app.include_router(notifications_router)
 app.include_router(inbox_router)
+app.include_router(storage_router)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

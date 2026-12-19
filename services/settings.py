@@ -485,9 +485,51 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "label": "Keep 🔔 notifications for (days)",
         "help": "Older notifications are deleted by the nightly run.",
     },
+    # ── Where uploaded files live: this server's disk or S3 ────────────
+    # Edited on Settings -> File storage (routers/storage.py), never through
+    # PUT /api/settings: switching needs a connection test and file counts.
+    "storage.backend": {
+        "value": "local", "type": "str", "category": "File storage", "options": ["local", "s3"],
+        "label": "Where new uploads are saved",
+        "help": "local = this server's disk (the folders set under Meter readings / Agreements); "
+                "s3 = an S3 bucket (AWS S3, Cloudflare R2, MinIO). Files already saved stay readable "
+                "wherever they are.",
+    },
+    "storage.s3_bucket": {
+        "value": "", "type": "str", "category": "File storage",
+        "label": "S3 bucket name", "help": "A PRIVATE bucket. Files are never made public.",
+    },
+    "storage.s3_region": {
+        "value": "ap-south-1", "type": "str", "category": "File storage",
+        "label": "S3 region", "help": "ap-south-1 = Mumbai. Use 'auto' for Cloudflare R2.",
+    },
+    "storage.s3_endpoint": {
+        "value": "", "type": "str", "category": "File storage",
+        "label": "S3 endpoint URL (only for R2 / MinIO)",
+        "help": "Leave blank for AWS S3. R2: https://<account-id>.r2.cloudflarestorage.com",
+    },
+    "storage.s3_access_key": {
+        "value": "", "type": "str", "category": "File storage",
+        "label": "Access key ID",
+        "help": "Leave blank to use the server's own credentials (Kubernetes IAM role / env AWS_ACCESS_KEY_ID).",
+    },
+    "storage.s3_secret_key": {
+        "value": "", "type": "secret", "category": "File storage",
+        "label": "Secret access key", "help": "Never shown again once saved; leave blank to keep it.",
+    },
+    "storage.s3_prefix": {
+        "value": "", "type": "str", "category": "File storage",
+        "label": "Folder inside the bucket (optional)",
+        "help": "e.g. sahyadri/ - useful when one bucket is shared by several apps.",
+    },
+    "storage.s3_path_style": {
+        "value": False, "type": "bool", "category": "File storage",
+        "label": "Path-style addressing (MinIO)", "help": "Turn on for MinIO; leave off for AWS and R2.",
+    },
 }
 
 NOTIFY_PREFIX = "notify."
+STORAGE_PREFIX = "storage."
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -546,10 +588,12 @@ def describe_for(app: str) -> list:
     """
     if app == "notify":
         return [item for item in describe() if str(item["key"]).startswith(NOTIFY_PREFIX)]
+    if app == "storage":
+        return [item for item in describe() if str(item["key"]).startswith(STORAGE_PREFIX)]
     want_scheduler = app == "scheduler"
     return [item for item in describe()
             if is_scheduler_key(item["key"]) == want_scheduler
-            and (want_scheduler or not str(item["key"]).startswith(NOTIFY_PREFIX))]
+            and (want_scheduler or not str(item["key"]).startswith((NOTIFY_PREFIX, STORAGE_PREFIX)))]
 
 
 def _coerce(raw: Any, type_name: str) -> Any:
@@ -765,6 +809,15 @@ def _validate(values: Dict[str, Any], current: Optional[Dict[str, Any]] = None) 
     for key in ("notify.quiet_start_hour", "notify.quiet_end_hour"):
         if key in values and not (0 <= int(values[key]) <= 23):
             raise ValueError("Quiet hours must be between 0 and 23")
+    if "storage.backend" in values and str(values["storage.backend"]).strip().lower() not in ("local", "s3"):
+        raise ValueError("Storage must be 'local' or 's3'")
+    if "storage.s3_endpoint" in values and str(values["storage.s3_endpoint"]).strip():
+        if not str(values["storage.s3_endpoint"]).strip().startswith(("https://", "http://")):
+            raise ValueError("S3 endpoint must start with https://")
+    if "storage.s3_bucket" in values and str(values["storage.s3_bucket"]).strip():
+        import re as _re
+        if not _re.fullmatch(r"[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]", str(values["storage.s3_bucket"]).strip()):
+            raise ValueError("Bucket name: 3-63 lowercase letters, digits, dots or dashes")
     if "notify.inbox_keep_days" in values and not (30 <= int(values["notify.inbox_keep_days"]) <= 730):
         raise ValueError("Keep notifications for 30 to 730 days")
     if "notify.push_service_account" in values and str(values["notify.push_service_account"]).strip():

@@ -20,7 +20,7 @@ from core.security import require_tenant
 from models.schema import Meter, MeterReading, Shop, User
 from services import meter as meter_service
 from services import notifications
-from services import photo_storage
+from services import file_storage, photo_storage
 from services import settings as settings_service
 from services.audit import write_audit
 from helpers.meter import _meter_error, _tenant_shop_ids, _reading_to_dict, _readings_to_dicts
@@ -201,7 +201,7 @@ async def submit_meter_reading(
     # never leaves an orphaned photo on disk.
     if photo_key:
         try:
-            photo_storage.save(str(cfg.get("meter.photo_storage_dir")), photo_key, photo_bytes)
+            reading.photo_storage = file_storage.save_new(db, "meter_photos", photo_key, photo_bytes, photo_mime)
         except photo_storage.PhotoStorageError as exc:
             db.rollback()
             logger.error("Meter photo save failed for user %s: %s", current_user.id, exc)

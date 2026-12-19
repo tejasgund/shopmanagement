@@ -101,6 +101,11 @@ def update_settings(
                    + ", ".join(intruders),
         )
 
+    storage = sorted(k for k in payload.values if str(k).startswith(settings_service.STORAGE_PREFIX))
+    if storage:
+        raise HTTPException(400, detail="File storage settings are saved on Settings → File storage: "
+                                        + ", ".join(storage))
+
     try:
         changed = settings_service.set_many(db, payload.values, actor_id=actor.id)
     except ValueError as exc:
@@ -139,6 +144,8 @@ def reset_settings(
     q = q.filter(~AppSetting.key.like(f"{settings_service.SCHEDULER_PREFIX}%"))
     # Same for the WhatsApp screen's settings (API key, numbers, switches).
     q = q.filter(~AppSetting.key.like(f"{settings_service.NOTIFY_PREFIX}%"))
+    # ...and file storage: resetting it could orphan every file saved in S3.
+    q = q.filter(~AppSetting.key.like(f"{settings_service.STORAGE_PREFIX}%"))
     rows = q.all()
     removed = [r.key for r in rows]
     for row in rows:

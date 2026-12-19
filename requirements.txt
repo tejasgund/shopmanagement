@@ -36,6 +36,10 @@ fpdf2==2.8.1
 # Payments (Razorpay Standard Checkout for tenant online payments)
 razorpay==2.0.1
 
+# File storage in S3 / Cloudflare R2 / MinIO (optional - Settings -> File storage;
+# local disk needs nothing). services/file_storage.py
+boto3==1.45.5
+
 # Testing
 pytest==8.3.3
 httpx==0.27.2           # required by fastapi.testclient

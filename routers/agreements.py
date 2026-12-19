@@ -19,7 +19,7 @@ from core.database import get_db
 from core.logger import get_logger
 from core.security import get_current_user, require_admin, require_tenant
 from models.schema import AgreementDocument, Shop, User, UserShop
-from services import document_storage
+from services import document_storage, file_storage
 from services import settings as settings_service
 from services.audit import write_audit
 
@@ -193,11 +193,11 @@ async def upload_agreement_document(
     # Write the file only once the row is valid, so a failed insert never
     # leaves an orphan file on disk.
     try:
-        document_storage.save(str(cfg.get("agreement.storage_dir")), key, content)
+        doc.storage = file_storage.save_new(db, "agreements", key, content, mime)
     except document_storage.DocumentStorageError as exc:
         db.rollback()
         logger.error("Agreement file save failed (user %s shop %s): %s", user_id, shop_id, exc)
-        raise HTTPException(500, detail="Could not save the file on the server.")
+        raise HTTPException(500, detail=str(exc) or "Could not save the file on the server.")
 
     write_audit(db, current_user.id, "UPLOAD", "agreement_documents", doc.id, new_data={
         "user_id": user_id, "shop_id": shop_id, "title": clean_title,
@@ -231,15 +231,14 @@ def delete_agreement_document(
         raise HTTPException(404, detail="Document not found")
 
     old = document_to_dict(doc)
-    key = doc.file_path
+    key, location = doc.file_path, doc.storage
     db.delete(doc)
     write_audit(db, current_user.id, "DELETE", "agreement_documents", id, old_data=old)
     db.commit()
 
     # File removed after the commit: if the commit failed the row (and so the
     # file) must still be there. A missing file is not an error here.
-    cfg = settings_service.get_all(db)
-    document_storage.delete(str(cfg.get("agreement.storage_dir")), key)
+    file_storage.delete(db, "agreements", key, location)
     return {"success": True, "message": "Document deleted"}
 
 
@@ -274,10 +273,11 @@ def download_agreement_document(
     if not doc or (current_user.role != "admin" and doc.user_id != current_user.id):
         raise HTTPException(404, detail="Document not found")
 
-    cfg = settings_service.get_all(db)
     try:
-        content = document_storage.read(str(cfg.get("agreement.storage_dir")), doc.file_path)
-    except document_storage.DocumentStorageError:
+        content = file_storage.read(db, "agreements", doc.file_path, doc.storage)
+    except document_storage.DocumentStorageError as exc:
+        if "missing" not in str(exc):
+            raise HTTPException(503, detail="The file store could not be reached. Please try again in a minute.")
         raise HTTPException(404, detail="The file is missing from the server. Please contact the office.")
 
     shop = db.query(Shop).filter(Shop.id == doc.shop_id).first()

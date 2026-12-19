@@ -23,7 +23,7 @@ from models.schema import Meter, MeterReading, Shop, User, UserShop
 from schemas.api import ApproveReadingRequest, RejectReadingRequest, VerifyReadingRequest
 from services import meter as meter_service
 from services import notifications
-from services import photo_storage
+from services import file_storage, photo_storage
 from services import settings as settings_service
 from services.audit import write_audit
 from services.meter import MeterError
@@ -80,8 +80,10 @@ def get_meter_photo(
 
     cfg = settings_service.get_all(db)
     try:
-        content = photo_storage.read(str(cfg.get("meter.photo_storage_dir")), reading.photo_path)
+        content = file_storage.read(db, "meter_photos", reading.photo_path, reading.photo_storage)
     except photo_storage.PhotoStorageError as exc:
+        if "missing" not in str(exc):
+            raise HTTPException(503, detail="The file store could not be reached. Please try again in a minute.")
         raise HTTPException(404, detail=str(exc))
 
     return Response(
@@ -216,7 +218,7 @@ async def collect_meter_reading(
     # never leaves an orphaned photo on disk.
     if photo_key:
         try:
-            photo_storage.save(str(cfg.get("meter.photo_storage_dir")), photo_key, photo_bytes)
+            reading.photo_storage = file_storage.save_new(db, "meter_photos", photo_key, photo_bytes, photo_mime)
         except photo_storage.PhotoStorageError as exc:
             db.rollback()
             logger.error("Meter photo save failed (admin-collected) for meter %s: %s", meter.id, exc)
