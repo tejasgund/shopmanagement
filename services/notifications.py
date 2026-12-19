@@ -1,5 +1,14 @@
 """
-services/notifications.py - WhatsApp (and, later, SMS) messages to tenants and admins.
+services/notifications.py - notifications to tenants and admins on every channel:
+    in-app 🔔 (user_notifications table), phone push (Firebase, services/push.py),
+    WhatsApp (Fast2SMS) and, later, SMS.
+
+CHANNELS PER EVENT
+    Each event has three switches, set on the admin Notifications -> Rules
+    screen: in-app (free, on by default), push (free, on by default, works
+    once Firebase is set up) and WhatsApp (paid, off until a template is
+    chosen). notify() is still the ONE entry point: it writes the 🔔 row,
+    queues a push row and a WhatsApp row as the switches say.
 
 HOW A MESSAGE TRAVELS
     1. Something happens (bill created, money received, reading rejected ...)
@@ -51,10 +60,11 @@ from sqlalchemy.orm import Session
 from core.config import APP_TIMEZONE
 from core.logger import get_logger
 from models.schema import (
-    AppSetting, Bill, Complex, DepositPayment, Meter, MeterReading, NotificationLog,
-    NotificationTemplate, Receipt, Shop, User, UserShop,
+    AppSetting, Bill, Complex, DepositPayment, DeviceToken, Meter, MeterReading, NotificationLog,
+    NotificationTemplate, Receipt, SchedulerRun, Shop, User, UserNotification, UserShop,
 )
 from services import fast2sms
+from services import push as push_service
 from services import settings as settings_service
 
 logger = get_logger("app")
@@ -107,17 +117,23 @@ FIELDS: Dict[str, Tuple[str, str, str]] = OrderedDict([
     ("received_today",   ("Money received today", "आज मिळालेले पैसे", "45,000")),
     ("receipts_today",   ("Receipts today", "आजच्या पावत्या", "6")),
     ("pending_readings", ("Readings waiting for review", "तपासायचे रीडिंग", "3")),
+    ("headline",         ("Announcement title", "घोषणेचे शीर्षक", "Water supply")),
+    ("message",          ("Announcement text", "घोषणेचा मजकूर", "Water will be off tomorrow, 10 am to 2 pm.")),
+    ("wallet_balance",   ("WhatsApp wallet balance", "Wallet शिल्लक", "80")),
+    ("scheduler",        ("Automatic job", "Automatic काम", "Monthly rent bills")),
+    ("days_overdue",     ("Days overdue", "किती दिवस थकले", "45")),
 ])
 
 COMMON = ["tenant_name", "mobile", "shop", "complex", "total_due", "advance",
           "portal_link", "app_name", "support_contact"]
 
 
-def _ev(group, audience, en, mr, fields, default_vars, options=None, pdf=False, desc=""):
+def _ev(group, audience, en, mr, fields, default_vars, options=None, pdf=False, desc="",
+        inapp=True, push=True):
     return {"group": group, "audience": audience, "label_en": en, "label_mr": mr,
             "fields": list(dict.fromkeys((COMMON if audience == "tenant" else []) + fields)),
             "default_vars": default_vars, "options": options or {}, "supports_pdf": pdf,
-            "description": desc}
+            "description": desc, "inapp": inapp, "push": push}
 
 
 # group: instant (sent when it happens) | reminder (cron) | admin
@@ -149,7 +165,7 @@ EVENTS: "OrderedDict[str, dict]" = OrderedDict([
     ("reading_approved", _ev("instant", "tenant", "Meter reading approved", "रीडिंग मंजूर",
         ["meter_no", "reading", "units", "amount", "month"],
         ["tenant_name", "shop", "reading", "units", "amount"],
-        desc="Usually not needed if 'New electricity bill' is on - it covers the same news.")),
+        desc="Usually not needed if 'New electricity bill' is on - it covers the same news.", push=False)),
     ("reading_rejected", _ev("instant", "tenant", "Meter reading rejected", "रीडिंग नाकारले",
         ["meter_no", "reading", "reason"],
         ["tenant_name", "shop", "reason", "portal_link"],
@@ -198,11 +214,110 @@ EVENTS: "OrderedDict[str, dict]" = OrderedDict([
         ["date", "received_today", "receipts_today", "total_due", "pending_readings"],
         options={"hour": 18},
         desc="Sent by the evening cron run.")),
+    ("admin_agreement_expiring", _ev("admin", "admin", "Admin: agreement ending soon", "Admin: करार संपत आहे",
+        ["tenant_name", "shop", "end_date", "days_left"],
+        ["tenant_name", "shop", "end_date", "days_left"],
+        options={"days_before": 30},
+        desc="Once per shop, this many days before its agreement ends.")),
+    ("admin_long_overdue", _ev("admin", "admin", "Admin: long overdue tenant", "Admin: खूप दिवस थकबाकी",
+        ["tenant_name", "shop", "total_due", "days_overdue", "months_unpaid"],
+        ["tenant_name", "shop", "total_due", "days_overdue"],
+        options={"after_days": 30},
+        desc="Once a month per tenant whose oldest unpaid bill is this many days past its due date.")),
+    ("admin_wallet_low", _ev("admin", "admin", "Admin: WhatsApp balance low", "Admin: WhatsApp balance कमी",
+        ["wallet_balance"], ["wallet_balance"],
+        desc="Once a day while the Fast2SMS wallet is below the alert amount (WhatsApp -> Setup).")),
+    ("admin_scheduler_failed", _ev("admin", "admin", "Admin: automatic job failed", "Admin: Automatic काम अयशस्वी",
+        ["scheduler", "date", "reason"], ["scheduler", "date", "reason"],
+        desc="When the monthly rent or late-fee job fails or finishes with errors.")),
+    ("announcement", _ev("announcement", "tenant", "Announcement", "घोषणा",
+        ["headline", "message"], ["tenant_name", "headline", "message"],
+        desc="Messages the admin writes on Notifications -> Announcements. "
+             "WhatsApp needs an approved template with the title and text as variables.")),
 ])
+
+# ── What the 🔔 and the phone notification say (WhatsApp uses Meta templates) ──
+# (title_en, body_en, title_mr, body_mr, screen to open). {field} = context value.
+MESSAGES: Dict[str, Tuple[str, str, str, str, str]] = {
+    "bill_rent": ("New rent bill", "Rent for {month}: ₹{amount}, shop {shop}. Please pay by {due_date}.",
+                  "नवीन भाडे बिल", "{month} चे भाडे ₹{amount} (दुकान {shop}). कृपया {due_date} पर्यंत भरा.", "bills"),
+    "bill_electricity": ("New electricity bill", "Electricity for {month}: ₹{amount}, shop {shop}. Please pay by {due_date}.",
+                         "नवीन वीज बिल", "{month} चे वीज बिल ₹{amount} (दुकान {shop}). शेवटची तारीख {due_date}.", "bills"),
+    "bill_other": ("New bill: {bill_type}", "₹{amount} for {bill_type}, shop {shop}. Please pay by {due_date}.",
+                   "नवीन बिल: {bill_type}", "{bill_type} चे ₹{amount} (दुकान {shop}). शेवटची तारीख {due_date}.", "bills"),
+    "late_fee": ("Late fee added", "₹{amount} late fee on {original_bill}. Total due now: ₹{total_due}.",
+                 "उशिराचा दंड लागला", "{original_bill} वर ₹{amount} दंड लागला. आता एकूण बाकी ₹{total_due}.", "bills"),
+    "payment_received": ("Payment received", "We received ₹{amount} ({method}) for {months_paid}. Receipt {receipt_no}.",
+                         "पैसे मिळाले", "₹{amount} ({method}) मिळाले - {months_paid}. पावती {receipt_no}.", "payments"),
+    "online_payment": ("Payment successful", "Your online payment of ₹{amount} for {months_paid} is received. Receipt {receipt_no}.",
+                       "पैसे भरले", "तुमचे ₹{amount} ऑनलाइन भरले - {months_paid}. पावती {receipt_no}.", "payments"),
+    "reading_approved": ("Meter reading approved", "Reading {reading} approved: {units} units, ₹{amount}.",
+                         "रीडिंग मंजूर", "रीडिंग {reading} मंजूर: {units} युनिट, ₹{amount}.", "meter"),
+    "reading_rejected": ("Meter reading rejected", "Please send a new photo. Reason: {reason}",
+                         "रीडिंग नाकारले", "कृपया नवीन फोटो पाठवा. कारण: {reason}", "meter"),
+    "refund": ("Advance refunded", "₹{amount} of your advance was given back on {date}.",
+               "आगाऊ रक्कम परत", "तुमची ₹{amount} आगाऊ रक्कम {date} रोजी परत दिली.", "payments"),
+    "deposit_received": ("Deposit received", "₹{amount} deposit received for shop {shop}. Still to pay: ₹{deposit_left}.",
+                         "अनामत मिळाली", "दुकान {shop} साठी ₹{amount} अनामत मिळाली. बाकी ₹{deposit_left}.", "home"),
+    "agreement_uploaded": ("Agreement available", "{title} for shop {shop} is ready to view.",
+                           "करारपत्र उपलब्ध", "दुकान {shop} चे {title} पाहण्यासाठी उपलब्ध आहे.", "documents"),
+    "welcome": ("Welcome!", "Welcome to {app_name}. Your shop: {shop}. See your bills and pay online here.",
+                "स्वागत!", "{app_name} मध्ये स्वागत. तुमचे दुकान: {shop}. इथे बिले पाहा आणि ऑनलाइन भरा.", "home"),
+    "due_reminder": ("Payment due soon", "₹{amount} ({bill_types}) is due on {due_date}.",
+                     "भरण्याची तारीख जवळ आली", "₹{amount} ({bill_types}) ची शेवटची तारीख {due_date} आहे.", "bills"),
+    "overdue_reminder": ("Payment overdue", "₹{amount} is overdue ({months_unpaid} month(s)). Total due: ₹{total_due}.",
+                         "थकबाकी", "₹{amount} थकले आहेत ({months_unpaid} महिने). एकूण बाकी ₹{total_due}.", "bills"),
+    "meter_reminder": ("Send your meter reading", "Please send the meter photo for {meter_no} by {last_date}.",
+                       "मीटर रीडिंग पाठवा", "कृपया मीटर {meter_no} चा फोटो {last_date} पर्यंत पाठवा.", "meter"),
+    "agreement_expiring": ("Agreement ending soon", "The agreement for shop {shop} ends on {end_date} ({days_left} days left).",
+                           "करार संपत आहे", "दुकान {shop} चा करार {end_date} ला संपतो ({days_left} दिवस बाकी).", "documents"),
+    "announcement": ("{headline}", "{message}", "{headline}", "{message}", "inbox"),
+    "admin_online_payment": ("Online payment received", "{tenant_name} (shop {shop}) paid ₹{amount}. Receipt {receipt_no}.",
+                             "ऑनलाइन पैसे आले", "{tenant_name} (दुकान {shop}) यांनी ₹{amount} भरले. पावती {receipt_no}.", "billing"),
+    "admin_reading_submitted": ("New meter reading", "{tenant_name} (shop {shop}) sent reading {reading}. Please review it.",
+                                "नवीन मीटर रीडिंग", "{tenant_name} (दुकान {shop}) यांनी रीडिंग {reading} पाठवले. तपासा.", "meters"),
+    "admin_daily_summary": ("Today's summary",
+                            "Received ₹{received_today} in {receipts_today} receipt(s). Total due ₹{total_due}. "
+                            "Readings to review: {pending_readings}.",
+                            "आजचा सारांश",
+                            "आज ₹{received_today} मिळाले ({receipts_today} पावत्या). एकूण बाकी ₹{total_due}. "
+                            "तपासायचे रीडिंग: {pending_readings}.", "dashboard"),
+    "admin_agreement_expiring": ("Agreement ending soon", "{tenant_name}, shop {shop}: agreement ends on {end_date} ({days_left} days).",
+                                 "करार संपत आहे", "{tenant_name}, दुकान {shop}: करार {end_date} ला संपतो ({days_left} दिवस).", "shops"),
+    "admin_long_overdue": ("Long overdue", "{tenant_name} (shop {shop}) owes ₹{total_due}; oldest bill is {days_overdue} days overdue.",
+                           "खूप दिवस थकबाकी", "{tenant_name} (दुकान {shop}) कडे ₹{total_due} बाकी; सर्वात जुने बिल {days_overdue} दिवस थकले.", "billing"),
+    "admin_wallet_low": ("WhatsApp balance low", "Fast2SMS wallet has ₹{wallet_balance} left. Recharge to keep WhatsApp messages going.",
+                         "WhatsApp balance कमी", "Fast2SMS wallet मध्ये ₹{wallet_balance} उरले. WhatsApp चालू ठेवण्यासाठी recharge करा.", "whatsapp"),
+    "admin_scheduler_failed": ("Automatic job failed", "{scheduler} on {date} did not finish: {reason}",
+                               "Automatic काम अयशस्वी", "{scheduler} ({date}) पूर्ण झाले नाही: {reason}", "dashboard"),
+}
+
+
+class _Blank(dict):
+    def __missing__(self, key):
+        return "-"
+
+
+def render_texts(event_key: str, ctx: dict) -> dict:
+    """Title/body in both languages for the 🔔 row and the push message."""
+    t = MESSAGES.get(event_key) or (EVENTS.get(event_key, {}).get("label_en", event_key), "",
+                                    EVENTS.get(event_key, {}).get("label_mr", event_key), "", "inbox")
+    vals = _Blank({k: ("-" if v in (None, "") else str(v)) for k, v in ctx.items() if not str(k).startswith("_")})
+    def f(tpl):
+        try:
+            return tpl.format_map(vals).strip()
+        except (ValueError, IndexError):        # a stray { in an announcement
+            return tpl
+    if event_key == "announcement":            # the admin's own words, never formatted
+        title = str(ctx.get("headline") or "").strip() or "Announcement"
+        body = str(ctx.get("message") or "").strip()
+        return {"title_en": title, "body_en": body, "title_mr": title, "body_mr": body, "link": "inbox"}
+    return {"title_en": f(t[0])[:200], "body_en": f(t[1]), "title_mr": f(t[2])[:200], "body_mr": f(t[3]),
+            "link": t[4]}
 
 OPTION_LIMITS = {
     "days_before": (1, 60), "start_after_days": (0, 60), "repeat_every_days": (1, 60),
-    "max_times": (1, 20), "days_before_close": (0, 15), "hour": (0, 23),
+    "max_times": (1, 20), "days_before_close": (0, 15), "hour": (0, 23), "after_days": (7, 365),
 }
 
 
@@ -317,6 +432,8 @@ def event_config(db: Session, key: str, row: Optional[NotificationTemplate] = No
         "sms_message_id": (row.sms_message_id or "") if row else "",
         "sms_variables": _json(row.sms_variables, None) if row and row.sms_variables else list(spec["default_vars"]),
         "options": opts,
+        "inapp_enabled": bool(spec["inapp"] if (row is None or row.inapp_enabled is None) else row.inapp_enabled),
+        "push_enabled": bool(spec["push"] if (row is None or row.push_enabled is None) else row.push_enabled),
         "updated_at": row.updated_at.isoformat() if row and row.updated_at else None,
     }
 
@@ -333,9 +450,19 @@ def all_event_configs(db: Session) -> List[dict]:
             "fields": [{"key": f, "label_en": FIELDS[f][0], "label_mr": FIELDS[f][1], "sample": FIELDS[f][2]}
                        for f in spec["fields"]],
             "option_defaults": spec["options"],
+            "has_text": key in MESSAGES,
+            **_sample_texts(key),
         })
         out.append(c)
     return out
+
+
+def _sample_texts(key: str) -> dict:
+    """What the 🔔 / phone notification will say, filled with sample values."""
+    if key not in MESSAGES:
+        return {"text_en": "", "text_mr": ""}
+    t = render_texts(key, {f: v[2] for f, v in FIELDS.items()})
+    return {"text_en": f"{t['title_en']} - {t['body_en']}", "text_mr": f"{t['title_mr']} - {t['body_mr']}"}
 
 
 def save_event_config(db: Session, key: str, changes: dict, actor_id: Optional[int]) -> dict:
@@ -376,6 +503,9 @@ def save_event_config(db: Session, key: str, changes: dict, actor_id: Optional[i
         row.attach_pdf = bool(changes["attach_pdf"]) and spec["supports_pdf"]
     if "enabled" in changes and changes["enabled"] is not None:
         row.enabled = bool(changes["enabled"])
+    for name in ("inapp_enabled", "push_enabled"):
+        if name in changes and changes[name] is not None:
+            setattr(row, name, bool(changes[name]))
     row.updated_by = actor_id
     db.flush()
     cfg = event_config(db, key, row)
@@ -535,19 +665,131 @@ def _add_row(db: Session, **kw) -> Optional[NotificationLog]:
 def notify(db: Session, event_key: str, *, user: Optional[User] = None, context: Optional[dict] = None,
            dedupe: str, related: Tuple[Optional[str], Optional[int]] = (None, None),
            actor_id: Optional[int] = None, manual: bool = False, pdf_receipt_id: Optional[int] = None,
-           ignore_switch: bool = False, numbers: Optional[List[str]] = None) -> List[NotificationLog]:
+           ignore_switch: bool = False, numbers: Optional[List[str]] = None,
+           channels: Optional[Iterable[str]] = None) -> List[NotificationLog]:
     """
-    Queue a message. Safe to call anywhere: it never raises (a failure is
-    logged and swallowed), never sends inside the transaction, and is a no-op
-    when notifications are off.
+    Notify on every channel switched on for this event: the 🔔 inbox row and
+    a push message (see _deliver_app) and a WhatsApp/SMS message.
+
+    Returns the WhatsApp/SMS log rows only (what the WhatsApp screen counts).
+    `channels` (e.g. {"inapp", "push"}) replaces the event's own switches -
+    announcements use it. Safe to call anywhere: it never raises (a failure
+    is logged and swallowed) and never sends inside the transaction.
     """
+    chans = set(channels) if channels is not None else None
+    try:
+        _deliver_app(db, event_key, user=user, context=context or {}, dedupe=dedupe, related=related,
+                     manual=manual, channels=chans)
+    except Exception as exc:                                    # pragma: no cover - defensive
+        logger.exception("notify(%s) in-app/push failed: %s", event_key, exc)
+    if chans is not None and "whatsapp" not in chans:
+        return []
     try:
         return _notify(db, event_key, user=user, context=context or {}, dedupe=dedupe, related=related,
                        actor_id=actor_id, manual=manual, pdf_receipt_id=pdf_receipt_id,
-                       ignore_switch=ignore_switch, numbers=numbers)
+                       ignore_switch=ignore_switch or chans is not None, numbers=numbers)
     except Exception as exc:                                    # pragma: no cover - defensive
         logger.exception("notify(%s) failed - message not queued: %s", event_key, exc)
         return []
+
+
+# ── In-app 🔔 and push ───────────────────────────────────────────────────
+
+def _push_language(user: User) -> str:
+    if user.language in ("mr", "en"):
+        return user.language
+    return "en" if user.role == "admin" else "mr"
+
+
+def _insert_ignore(db: Session, model, values: dict) -> Optional[int]:
+    """INSERT that silently does nothing on a duplicate UNIQUE key; the new id or None."""
+    from sqlalchemy import insert
+    stmt = insert(model).values(**values)
+    dialect = db.get_bind().dialect.name
+    if dialect == "mysql":
+        stmt = stmt.prefix_with("IGNORE")
+    elif dialect == "sqlite":
+        stmt = stmt.prefix_with("OR IGNORE")
+    result = db.execute(stmt)
+    if not result.rowcount:
+        return None
+    return result.inserted_primary_key[0]
+
+
+def app_recipients(db: Session, audience: str, user: Optional[User]) -> List[User]:
+    if audience == "admin":
+        return db.query(User).filter(User.role == "admin", User.is_active.is_(True)).order_by(User.id).all()
+    if user is None or not user.is_active:
+        return []
+    return [user]
+
+
+def _deliver_app(db: Session, event_key: str, *, user: Optional[User], context: dict, dedupe: str,
+                 related: Tuple[Optional[str], Optional[int]], manual: bool,
+                 channels: Optional[set]) -> int:
+    """
+    Write the 🔔 row for each recipient and queue a push for each.
+
+    The row is written even when the event's in-app switch is off (hidden,
+    visible=False): it is how the reminder logic knows a reminder already
+    went out by push. Duplicate dedupe keys are silently ignored, so cron
+    re-runs never notify twice.
+    """
+    if event_key not in EVENTS:
+        return 0
+    cfg = _cfg(db)
+    spec = EVENTS[event_key]
+    ec = event_config(db, event_key)
+    if channels is None:
+        inapp_on, push_on = ec["inapp_enabled"], ec["push_enabled"]
+    else:
+        inapp_on, push_on = "inapp" in channels, "push" in channels
+    push_on = push_on and push_service.ready(cfg)
+    if not inapp_on and not push_on:
+        return 0
+    recipients = app_recipients(db, spec["audience"], user)
+    if not recipients:
+        return 0
+    ctx = dict(context)
+    if spec["audience"] == "tenant" and user is not None:
+        base = tenant_context(db, user, cfg)
+        base.update({k: v for k, v in ctx.items() if v is not None})
+        ctx = base
+    ctx.setdefault("app_name", cfg.get("app.name") or "-")
+    texts = render_texts(event_key, ctx)
+    data = {k: v for k, v in ctx.items() if str(k).startswith("_") and k not in ("_lang", "_pdf_receipt_id")}
+    now = utcnow()
+    send_after = now if manual else (_quiet_until(cfg) or now)
+    db.flush()
+    n = 0
+    for u in recipients:
+        nid = _insert_ignore(db, UserNotification, {
+            "user_id": u.id, "event_key": event_key, "link": texts["link"],
+            "title_en": texts["title_en"], "body_en": texts["body_en"],
+            "title_mr": texts["title_mr"], "body_mr": texts["body_mr"],
+            "related_type": related[0], "related_id": related[1], "ref": dedupe[:190],
+            "dedupe_key": f"{dedupe}:u{u.id}"[:190], "data": json.dumps(data, default=str) if data else None,
+            "visible": bool(inapp_on), "manual": bool(manual), "created_at": now,
+        })
+        if nid is None:
+            continue                     # already notified (cron re-run, retry ...)
+        n += 1
+        if not push_on:
+            continue
+        if spec["group"] == "reminder" and u.mute_reminder_push and not manual:
+            continue
+        lang = _push_language(u)
+        title, body = texts[f"title_{lang}"], texts[f"body_{lang}"]
+        row = _add_row(
+            db, event_key=event_key, channel="push", user_id=u.id, to_number=None, template_name=None,
+            variables=json.dumps([title, body], ensure_ascii=False),
+            context=json.dumps({"title": title, "body": body, "link": texts["link"], "notification_id": nid,
+                                "related_type": related[0], "related_id": related[1]},
+                               ensure_ascii=False, default=str),
+            related_type=related[0], related_id=related[1], status="queued",
+            dedupe_key=f"{dedupe}:push:u{u.id}"[:190], manual=manual, send_after=send_after,
+        )
+    return n
 
 
 def _notify(db, event_key, *, user, context, dedupe, related, actor_id, manual, pdf_receipt_id,
@@ -586,7 +828,10 @@ def _notify(db, event_key, *, user, context, dedupe, related, actor_id, manual, 
             return []
         recipients = [(None, n, None) for n in targets]
     else:
-        recipients = [(user, None, _skip_reason_for_tenant(user))]
+        reason = _skip_reason_for_tenant(user)
+        if not reason and spec["group"] == "reminder" and not manual and user.mute_reminder_whatsapp:
+            reason = "Tenant turned off WhatsApp reminders"
+        recipients = [(user, None, reason)]
 
     test_mode = bool(cfg.get("notify.test_mode"))
     test_number = normalize_number(cfg.get("notify.test_number"))
@@ -680,12 +925,13 @@ def verify_receipt_sig(receipt_id: int, exp: int, sig: str) -> bool:
     return hmac.compare_digest(sign_receipt(receipt_id, exp), str(sig))
 
 
-def _reminder_count_today(db: Session, user_id: int, exclude_id: int) -> int:
+def _reminder_count_today(db: Session, user_id: int, exclude_id: int, channel: str = "whatsapp") -> int:
     start_ist = ist_now().replace(hour=0, minute=0, second=0, microsecond=0)
     start_utc = start_ist.astimezone(timezone.utc).replace(tzinfo=None)
     reminder_keys = [k for k, s in EVENTS.items() if s["group"] == "reminder"]
     return db.query(NotificationLog).filter(
         NotificationLog.user_id == user_id, NotificationLog.event_key.in_(reminder_keys),
+        NotificationLog.channel == channel,
         NotificationLog.status.in_(["sending", "sent", "delivered", "read"]),
         NotificationLog.id != exclude_id, NotificationLog.manual.is_(False),
         NotificationLog.updated_at >= start_utc,
@@ -700,6 +946,8 @@ def send_row(db: Session, row: NotificationLog, cfg: Optional[dict] = None) -> N
     except ValueError:
         ctx = {}
     variables = json.loads(row.variables or "[]")
+    if row.channel == "push":
+        return send_push_row(db, row, cfg, ctx)
     if row.channel == "sms":
         res = fast2sms.send_sms_dlt(cfg, row.to_number, row.template_name, variables)
     else:
@@ -716,6 +964,44 @@ def send_row(db: Session, row: NotificationLog, cfg: Optional[dict] = None) -> N
             document_filename=f"{ctx.get('receipt_no', 'receipt')}.pdf" if doc_url else None,
         )
     return _finish(db, row, res, cfg)
+
+
+def send_push_row(db: Session, row: NotificationLog, cfg: dict, ctx: dict) -> NotificationLog:
+    """Deliver one push row to every phone the user has the app on."""
+    tokens = db.query(DeviceToken).filter(DeviceToken.user_id == row.user_id).all() if row.user_id else []
+    if not tokens:
+        row.status = "skipped"
+        row.error = "No phone with the app is signed in for this user"
+        row.retriable = False
+        db.flush()
+        return row
+    data = {"link": ctx.get("link") or "", "notification_id": ctx.get("notification_id") or "",
+            "related_type": ctx.get("related_type") or "", "related_id": ctx.get("related_id") or "",
+            "event": row.event_key}
+    ok, errors, retriable = 0, [], False
+    for t in tokens:
+        res = push_service.send(cfg, t.token, ctx.get("title") or "", ctx.get("body") or "", data)
+        if res.ok:
+            ok += 1
+            if not row.provider_request_id:
+                row.provider_request_id = (res.message_id or "")[-80:] or None
+        else:
+            errors.append(res.error or "Unknown error")
+            retriable = retriable or res.retriable
+            if res.unregistered:
+                db.delete(t)             # app uninstalled / token replaced: forget this phone
+    row.to_number = f"{len(tokens)} phone(s)"
+    if ok:
+        row.status = "sent"
+        row.sent_at = utcnow()
+        row.retriable = False
+        row.error = None if not errors else f"{ok} of {len(tokens)} phones: " + "; ".join(errors)[:1800]
+    else:
+        row.status = "failed"
+        row.error = "; ".join(dict.fromkeys(errors))[:2000] or "Not delivered"
+        row.retriable = retriable and row.attempts < 3
+    db.flush()
+    return row
 
 
 def _finish(db: Session, row: NotificationLog, res, cfg: dict) -> NotificationLog:
@@ -772,10 +1058,14 @@ def process_ids(log_ids: Iterable[int]) -> int:
     db = SessionLocal()
     try:
         cfg = _cfg(db)
-        if not is_enabled(cfg):
+        wa_on, push_on = is_enabled(cfg), push_service.ready(cfg)
+        if not wa_on and not push_on:
             return 0
         for log_id in log_ids:
             try:
+                ch = db.query(NotificationLog.channel).filter(NotificationLog.id == log_id).scalar()
+                if ch is None or (ch == "push" and not push_on) or (ch != "push" and not wa_on):
+                    continue          # that channel is switched off: leave it waiting
                 if not claim(db, log_id):
                     continue
                 row = db.get(NotificationLog, log_id)
@@ -783,7 +1073,7 @@ def process_ids(log_ids: Iterable[int]) -> int:
                 spec = EVENTS.get(row.event_key, {})
                 if spec.get("group") == "reminder" and not row.manual and row.user_id:
                     limit = int(cfg.get("notify.daily_reminder_limit") or 3)
-                    if _reminder_count_today(db, row.user_id, row.id) >= limit:
+                    if _reminder_count_today(db, row.user_id, row.id, row.channel) >= limit:
                         row.status = "queued"
                         row.attempts = max(0, row.attempts - 1)
                         row.send_after = (ist_now() + timedelta(days=1)).replace(
@@ -874,6 +1164,14 @@ def mark_enabled_now(db: Session) -> None:
     db.flush()
 
 
+def event_active(db: Session, key: str, cfg: Optional[dict] = None) -> bool:
+    """Is ANY channel of this event on? (reminders are worked out only then)"""
+    cfg = cfg or _cfg(db)
+    ec = event_config(db, key)
+    return bool((ec["enabled"] and is_enabled(cfg)) or ec["inapp_enabled"]
+                or (ec["push_enabled"] and push_service.ready(cfg)))
+
+
 def _tenants(db: Session, ids: Iterable[int]) -> Dict[int, User]:
     ids = list(set(ids))
     if not ids:
@@ -887,8 +1185,9 @@ def catch_up_bills(db: Session) -> int:
     bills = db.query(Bill).filter(Bill.created_at >= since).all()
     if not bills:
         return 0
-    done = {k for (k,) in db.query(NotificationLog.dedupe_key).filter(
-        NotificationLog.dedupe_key.in_([f"bill:{b.id}" for b in bills])).all()}
+    keys = [f"bill:{b.id}" for b in bills]
+    done = {k for (k,) in db.query(NotificationLog.dedupe_key).filter(NotificationLog.dedupe_key.in_(keys)).all()}
+    done |= {k for (k,) in db.query(UserNotification.ref).filter(UserNotification.ref.in_(keys)).all()}
     n = 0
     for b in bills:
         if f"bill:{b.id}" not in done:
@@ -898,7 +1197,7 @@ def catch_up_bills(db: Session) -> int:
 
 def due_reminders(db: Session, today: date) -> int:
     ec = event_config(db, "due_reminder")
-    if not ec["enabled"]:
+    if not event_active(db, "due_reminder"):
         return 0
     days = int(ec["options"]["days_before"])
     end = datetime.combine(today + timedelta(days=days), datetime.max.time())
@@ -910,6 +1209,12 @@ def due_reminders(db: Session, today: date) -> int:
     for (ctx,) in db.query(NotificationLog.context).filter(NotificationLog.event_key == "due_reminder").all():
         try:
             reminded.update(json.loads(ctx or "{}").get("_bill_ids", []))
+        except ValueError:
+            pass
+    for (data,) in db.query(UserNotification.data).filter(UserNotification.event_key == "due_reminder",
+                                                          UserNotification.manual.is_(False)).all():
+        try:
+            reminded.update(json.loads(data or "{}").get("_bill_ids", []))
         except ValueError:
             pass
     by_user = defaultdict(list)
@@ -949,7 +1254,7 @@ def overdue_context(db: Session, user: User, today: date) -> Optional[dict]:
 
 def overdue_reminders(db: Session, today: date) -> int:
     ec = event_config(db, "overdue_reminder")
-    if not ec["enabled"]:
+    if not event_active(db, "overdue_reminder"):
         return 0
     o = ec["options"]
     cutoff = datetime.combine(today - timedelta(days=int(o["start_after_days"])), datetime.min.time())
@@ -966,9 +1271,15 @@ def overdue_reminders(db: Session, today: date) -> int:
             NotificationLog.user_id == uid, NotificationLog.event_key == "overdue_reminder",
             NotificationLog.manual.is_(False), NotificationLog.status != "skipped",
             NotificationLog.created_at >= oldest).order_by(NotificationLog.created_at.desc()).all())
-        if len(prev) >= int(o["max_times"]):
+        prev_app = [t for (t,) in db.query(UserNotification.created_at).filter(
+            UserNotification.user_id == uid, UserNotification.event_key == "overdue_reminder",
+            UserNotification.manual.is_(False), UserNotification.created_at >= oldest).all()]
+        # A reminder that went by WhatsApp AND 🔔 is one reminder, not two:
+        # count the channel that has more, take the latest send of either.
+        times = [p.created_at for p in prev] + prev_app
+        if max(len(prev), len(prev_app)) >= int(o["max_times"]):
             continue
-        if prev and (utcnow() - prev[0].created_at).days < int(o["repeat_every_days"]):
+        if times and (utcnow() - max(times)).days < int(o["repeat_every_days"]):
             continue
         n += len(notify(db, "overdue_reminder", user=user, context=ctx,
                         dedupe=f"overdue:{uid}:{today.isoformat()}"))
@@ -977,7 +1288,7 @@ def overdue_reminders(db: Session, today: date) -> int:
 
 def meter_reminders(db: Session, today: date) -> int:
     ec = event_config(db, "meter_reminder")
-    if not ec["enabled"]:
+    if not event_active(db, "meter_reminder"):
         return 0
     cfg = _cfg(db)
     import calendar
@@ -1020,7 +1331,7 @@ def meter_reminders(db: Session, today: date) -> int:
 
 def agreement_reminders(db: Session, today: date) -> int:
     ec = event_config(db, "agreement_expiring")
-    if not ec["enabled"]:
+    if not event_active(db, "agreement_expiring"):
         return 0
     days = int(ec["options"]["days_before"])
     start = datetime.combine(today, datetime.min.time())
@@ -1056,7 +1367,7 @@ def daily_summary_context(db: Session, today: date) -> dict:
 
 def daily_summary(db: Session, now_ist: datetime) -> int:
     ec = event_config(db, "admin_daily_summary")
-    if not ec["enabled"] or now_ist.hour < int(ec["options"]["hour"]):
+    if not event_active(db, "admin_daily_summary") or now_ist.hour < int(ec["options"]["hour"]):
         return 0
     return len(notify(db, "admin_daily_summary", context=daily_summary_context(db, now_ist.date()),
                       dedupe=f"summary:{now_ist.date().isoformat()}"))
@@ -1082,14 +1393,117 @@ def requeue_retriable(db: Session) -> int:
     return len(rows)
 
 
+def admin_agreement_alerts(db: Session, today: date) -> int:
+    if not event_active(db, "admin_agreement_expiring"):
+        return 0
+    days = int(event_config(db, "admin_agreement_expiring")["options"]["days_before"])
+    start = datetime.combine(today, datetime.min.time())
+    end = datetime.combine(today + timedelta(days=days), datetime.max.time())
+    rows = db.query(UserShop).filter(UserShop.agreement_end_date.isnot(None),
+                                     UserShop.agreement_end_date >= start,
+                                     UserShop.agreement_end_date <= end).all()
+    users = _tenants(db, [r.user_id for r in rows])
+    n = 0
+    for r in rows:
+        u = users.get(r.user_id)
+        if not u or not u.is_active:
+            continue
+        shop = db.get(Shop, r.shop_id)
+        ctx = {"tenant_name": u.name, "shop": shop.shop_number if shop else "-",
+               "end_date": fmt_date(r.agreement_end_date),
+               "days_left": str((r.agreement_end_date.date() - today).days)}
+        key = f"admin_agreement:{r.user_id}:{r.shop_id}:{r.agreement_end_date.date().isoformat()}"
+        n += _deliver_app(db, "admin_agreement_expiring", user=None, context=ctx, dedupe=key,
+                          related=("shop", r.shop_id), manual=False, channels=None)
+        notify_whatsapp_only(db, "admin_agreement_expiring", ctx, key, ("shop", r.shop_id))
+    return n
+
+
+def admin_overdue_alerts(db: Session, today: date) -> int:
+    if not event_active(db, "admin_long_overdue"):
+        return 0
+    after = int(event_config(db, "admin_long_overdue")["options"]["after_days"])
+    cutoff = datetime.combine(today - timedelta(days=after), datetime.min.time())
+    uids = {uid for (uid,) in db.query(Bill.user_id).filter(
+        Bill.pending_amount > 0, Bill.due_date.isnot(None), Bill.due_date < cutoff).distinct().all()}
+    users = _tenants(db, uids)
+    n = 0
+    for uid, u in users.items():
+        if not u.is_active:
+            continue
+        ctx = overdue_context(db, u, today)
+        if not ctx:
+            continue
+        tctx = tenant_context(db, u)
+        oldest = date.fromisoformat(ctx["_oldest_due"])
+        alert = {"tenant_name": u.name, "shop": tctx["shop"], "total_due": tctx["total_due"],
+                 "months_unpaid": ctx["months_unpaid"], "days_overdue": str((today - oldest).days)}
+        key = f"admin_overdue:{uid}:{today:%Y-%m}"
+        n += _deliver_app(db, "admin_long_overdue", user=None, context=alert, dedupe=key,
+                          related=("user", uid), manual=False, channels=None)
+        notify_whatsapp_only(db, "admin_long_overdue", alert, key, ("user", uid))
+    return n
+
+
+SCHEDULER_NAMES = {"auto_rent_generation": "Monthly rent bills", "due_bill_penalty": "Late fees"}
+
+
+def admin_scheduler_alerts(db: Session) -> int:
+    if not event_active(db, "admin_scheduler_failed"):
+        return 0
+    since = utcnow() - timedelta(days=2)
+    runs = db.query(SchedulerRun).filter(SchedulerRun.status.in_(["FAILED", "PARTIAL"]),
+                                         SchedulerRun.started_at >= since).all()
+    n = 0
+    for r in runs:
+        ctx = {"scheduler": SCHEDULER_NAMES.get(r.scheduler, r.scheduler), "date": fmt_date(r.run_date),
+               "reason": (r.error_message or f"{r.items_failed} item(s) failed")[:300]}
+        key = f"scheduler_failed:{r.id}"
+        n += _deliver_app(db, "admin_scheduler_failed", user=None, context=ctx, dedupe=key,
+                          related=("scheduler_run", r.id), manual=False, channels=None)
+        notify_whatsapp_only(db, "admin_scheduler_failed", ctx, key, ("scheduler_run", r.id))
+    return n
+
+
+def admin_wallet_alert(db: Session, amount: float, today: date) -> int:
+    cfg = _cfg(db)
+    limit = float(cfg.get("notify.low_balance_alert") or 0)
+    if not limit or amount >= limit or not event_active(db, "admin_wallet_low"):
+        return 0
+    ctx = {"wallet_balance": fmt_money(amount)}
+    key = f"wallet_low:{today.isoformat()}"
+    n = _deliver_app(db, "admin_wallet_low", user=None, context=ctx, dedupe=key,
+                     related=(None, None), manual=False, channels=None)
+    notify_whatsapp_only(db, "admin_wallet_low", ctx, key, (None, None))
+    return n
+
+
+def notify_whatsapp_only(db: Session, event_key: str, ctx: dict, dedupe: str, related) -> None:
+    """Admin alerts already got their 🔔/push above; this adds WhatsApp when it is on."""
+    try:
+        _notify(db, event_key, user=None, context=ctx, dedupe=dedupe, related=related, actor_id=None,
+                manual=False, pdf_receipt_id=None, ignore_switch=False, numbers=None)
+    except Exception as exc:                                       # pragma: no cover - defensive
+        logger.exception("WhatsApp for %s failed: %s", event_key, exc)
+
+
+def cleanup(db: Session) -> dict:
+    """Old 🔔 rows and phones that have not opened the app for half a year."""
+    cfg = _cfg(db)
+    days = int(cfg.get("notify.inbox_keep_days") or 180)
+    cut = utcnow() - timedelta(days=days)
+    inbox = db.query(UserNotification).filter(UserNotification.created_at < cut).delete(synchronize_session=False)
+    phones = db.query(DeviceToken).filter(DeviceToken.last_seen_at < utcnow() - timedelta(days=180)).delete(
+        synchronize_session=False)
+    return {"inbox": inbox, "devices": phones}
+
+
 def run(db: Session) -> dict:
     """One cron pass. Safe to run as often as you like - dedupe keys make it idempotent."""
     cfg = _cfg(db)
-    if not is_enabled(cfg):
-        return {"enabled": False}
     now = ist_now()
     today = now.date()
-    stats = {"enabled": True}
+    stats = {"enabled": is_enabled(cfg), "push": push_service.ready(cfg)}
     from services import receipts as receipt_service
     receipt_service.settle_all(db)        # advance pays new cron bills before anyone is reminded
     db.commit()
@@ -1099,6 +1513,10 @@ def run(db: Session) -> dict:
                      ("meter", lambda: meter_reminders(db, today)),
                      ("agreement", lambda: agreement_reminders(db, today)),
                      ("summary", lambda: daily_summary(db, now)),
+                     ("admin_agreements", lambda: admin_agreement_alerts(db, today)),
+                     ("admin_overdue", lambda: admin_overdue_alerts(db, today)),
+                     ("admin_scheduler", lambda: admin_scheduler_alerts(db)),
+                     ("cleanup", lambda: cleanup(db)),
                      ("retries", lambda: requeue_retriable(db))):
         try:
             stats[name] = fn()
@@ -1117,6 +1535,14 @@ def run(db: Session) -> dict:
         store_wallet(db, bal.data)
         db.commit()
         stats["wallet"] = bal.data
+        try:
+            if admin_wallet_alert(db, float(bal.data or 0), today):
+                db.commit()
+                process_ids([i for (i,) in db.query(NotificationLog.id).filter(
+                    NotificationLog.status == "queued", NotificationLog.send_after <= utcnow()).all()])
+        except Exception as exc:                                  # pragma: no cover - defensive
+            db.rollback()
+            logger.exception("Wallet alert failed: %s", exc)
     return stats
 
 

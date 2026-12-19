@@ -90,6 +90,13 @@ class User(Base):
     # Online rent discount (services/discount.py): per-tenant switch, on by
     # default; the global on/off and amount live in Settings.
     online_discount_enabled = Column(Boolean, nullable=False, default=True)
+    # In-app / push notifications (services/notifications.py, routers/inbox.py).
+    # language: the portal language the user last chose ("mr" / "en") - push
+    # messages go out in it. The two mute flags are the tenant's own choice
+    # to stop REMINDERS by push / WhatsApp (bills and receipts still come).
+    language               = Column(String(5), nullable=True)
+    mute_reminder_push     = Column(Boolean, nullable=False, default=False)
+    mute_reminder_whatsapp = Column(Boolean, nullable=False, default=False)
     is_active     = Column(Boolean, nullable=False, default=True)
     created_at    = Column(DateTime, nullable=False, default=now_utc)
     updated_at    = Column(DateTime, nullable=False, default=now_utc, onupdate=now_utc)
@@ -380,6 +387,10 @@ class NotificationTemplate(Base):
     wa_variables     = Column(Text, nullable=True)       # JSON list of field keys, in {{n}} order
     wa_template_text = Column(Text, nullable=True)       # approved body, cached for preview
     attach_pdf       = Column(Boolean, nullable=False, default=False)
+    # Other channels for the same event. NULL = the event's default
+    # (EVENTS[key]["inapp"] / ["push"]); True/False once the admin chose.
+    inapp_enabled    = Column(Boolean, nullable=True)
+    push_enabled     = Column(Boolean, nullable=True)
     sms_message_id   = Column(String(40), nullable=True) # DLT "Message ID" (future)
     sms_variables    = Column(Text, nullable=True)       # JSON list for {#var#} order
     options          = Column(Text, nullable=True)       # JSON: timing etc.
@@ -426,6 +437,80 @@ class NotificationLog(Base):
     __table_args__ = (
         Index("ix_notification_log_status_after", "status", "send_after"),
     )
+
+
+# ──────────────────────────────────────────────
+# user_notifications
+# The 🔔 inbox: one row per user per event. Written by notify() for every
+# event that fires, even when the event's in-app switch is off (visible =
+# False) - the row is also the record the reminder logic uses to know what
+# was already sent. Title/body are stored in both languages so the bell can
+# follow the language the user picks.
+# ──────────────────────────────────────────────
+class UserNotification(Base):
+    __tablename__ = "user_notifications"
+
+    id           = Column(Integer, primary_key=True, autoincrement=True)
+    user_id      = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    event_key    = Column(String(50), nullable=False, index=True)
+    title_en     = Column(String(200), nullable=False)
+    body_en      = Column(Text, nullable=True)
+    title_mr     = Column(String(200), nullable=False)
+    body_mr      = Column(Text, nullable=True)
+    link         = Column(String(60), nullable=True)        # screen to open: bills | payments | meter | ...
+    related_type = Column(String(30), nullable=True)
+    related_id   = Column(Integer, nullable=True)
+    ref          = Column(String(190), nullable=False, index=True)   # notify()'s dedupe value
+    dedupe_key   = Column(String(190), nullable=False, unique=True)  # ref + user
+    data         = Column(Text, nullable=True)              # JSON: _bill_ids etc. (reminder bookkeeping)
+    visible      = Column(Boolean, nullable=False, default=True)
+    manual       = Column(Boolean, nullable=False, default=False)
+    read_at      = Column(DateTime, nullable=True)
+    created_at   = Column(DateTime, nullable=False, default=now_utc, index=True)
+
+    __table_args__ = (
+        Index("ix_user_notifications_user_id", "user_id", "id"),
+        Index("ix_user_notifications_unread", "user_id", "visible", "read_at"),
+    )
+
+
+# ──────────────────────────────────────────────
+# device_tokens
+# A phone with the Android app that may receive push messages (Firebase
+# Cloud Messaging). Registered by the app after login, removed on logout,
+# and dropped automatically when Firebase says the token is no longer valid.
+# ──────────────────────────────────────────────
+class DeviceToken(Base):
+    __tablename__ = "device_tokens"
+
+    id           = Column(Integer, primary_key=True, autoincrement=True)
+    user_id      = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token        = Column(Text, nullable=False)
+    token_hash   = Column(String(64), nullable=False, unique=True)
+    platform     = Column(String(20), nullable=False, default="android")
+    app_version  = Column(String(20), nullable=True)
+    created_at   = Column(DateTime, nullable=False, default=now_utc)
+    last_seen_at = Column(DateTime, nullable=False, default=now_utc)
+
+
+# ──────────────────────────────────────────────
+# announcements
+# A message the admin wrote by hand to all / some tenants ("Water will be
+# off tomorrow"). Each recipient gets it through notify("announcement").
+# ──────────────────────────────────────────────
+class Announcement(Base):
+    __tablename__ = "announcements"
+
+    id          = Column(Integer, primary_key=True, autoincrement=True)
+    title       = Column(String(150), nullable=False)
+    body        = Column(Text, nullable=False)
+    audience    = Column(String(20), nullable=False, default="all")   # all | complexes | tenants
+    target      = Column(Text, nullable=True)                          # JSON list of ids
+    push        = Column(Boolean, nullable=False, default=True)
+    whatsapp    = Column(Boolean, nullable=False, default=False)
+    recipients  = Column(Integer, nullable=False, default=0)
+    created_by  = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at  = Column(DateTime, nullable=False, default=now_utc, index=True)
 
 
 # ──────────────────────────────────────────────

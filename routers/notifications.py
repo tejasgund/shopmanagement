@@ -15,6 +15,10 @@ Admin (all require_admin):
     POST /api/notifications/log/{id}/resend     send a failed/skipped message again
     POST /api/notifications/send                send a reminder/receipt by hand
     POST /api/notifications/run                 run the cron pass now
+    GET  /api/notifications/push/status         Firebase set up? phones signed in?
+    POST /api/notifications/push/test           push a test message to the admin's own phones
+    GET  /api/notifications/announcements       announcements sent so far
+    POST /api/notifications/announcements       send one (confirm=false: preview who gets it)
 Public:
     GET|POST /api/notifications/webhook/{token}            Fast2SMS delivery status
     GET      /api/public/receipts/{id}/{exp}/{sig}/receipt.pdf   signed, expiring
@@ -36,8 +40,9 @@ from sqlalchemy.orm import Session
 from core.database import get_db
 from core.logger import get_logger
 from core.security import require_admin
-from models.schema import NotificationLog, Receipt, User
+from models.schema import Announcement, Complex, DeviceToken, NotificationLog, Receipt, Shop, User, UserShop
 from services import fast2sms
+from services import push as push_service
 from services import notifications as nt
 from services import settings as settings_service
 from services.audit import write_audit
@@ -56,6 +61,19 @@ class EventUpdate(BaseModel):
     sms_message_id: Optional[str] = Field(None, max_length=40)
     sms_variables: Optional[List[str]] = None
     options: Optional[Dict[str, Any]] = None
+    inapp_enabled: Optional[bool] = None
+    push_enabled: Optional[bool] = None
+
+
+class AnnouncementIn(BaseModel):
+    title: str = Field(..., min_length=1, max_length=150)
+    body: str = Field(..., min_length=1, max_length=2000)
+    audience: str = Field("all", pattern="^(all|complexes|tenants)$")
+    complex_ids: List[int] = Field(default_factory=list)
+    user_ids: List[int] = Field(default_factory=list)
+    push: bool = True
+    whatsapp: bool = False
+    confirm: bool = False
 
 
 class TestSend(BaseModel):
@@ -119,8 +137,11 @@ def save_notify_settings(body: SettingsSave, db: Session = Depends(get_db), acto
         db.rollback()
         raise HTTPException(400, detail=str(exc))
     if changed:
-        masked = {k: ({"old": "***", "new": "***"} if k == "notify.fast2sms_api_key" else v)
+        secret_keys = {i["key"] for i in settings_service.describe_for("notify") if i["type"] == "secret"}
+        masked = {k: ({"old": "***", "new": "***"} if k in secret_keys else v)
                   for k, v in changed.items()}
+        if "notify.push_service_account" in changed:
+            push_service.clear_token_cache()
         write_audit(db, actor.id, "UPDATE", "app_settings", None, new_data=masked)
     if changed.get("notify.enabled", {}).get("new") is True:
         nt.mark_enabled_now(db)
@@ -169,8 +190,10 @@ def update_event(key: str, body: EventUpdate, db: Session = Depends(get_db), act
         db.rollback()
         raise HTTPException(400, detail=str(exc))
     write_audit(db, actor.id, "UPDATE", "notification_templates", None,
-                old_data={"event": key, **{k: before[k] for k in ("enabled", "wa_template_name", "wa_variables")}},
-                new_data={"event": key, **{k: after[k] for k in ("enabled", "wa_template_name", "wa_variables")}})
+                old_data={"event": key, **{k: before[k] for k in ("enabled", "inapp_enabled", "push_enabled",
+                                                                  "wa_template_name", "wa_variables")}},
+                new_data={"event": key, **{k: after[k] for k in ("enabled", "inapp_enabled", "push_enabled",
+                                                                 "wa_template_name", "wa_variables")}})
     db.commit()
     return next(e for e in nt.all_event_configs(db) if e["event_key"] == key)
 
@@ -244,6 +267,7 @@ def _log_dict(r: NotificationLog, names: dict) -> dict:
 @router.get("/api/notifications/log")
 def list_log(
     status: Optional[str] = None, event_key: Optional[str] = None, user_id: Optional[int] = None,
+    channel: Optional[str] = None,
     search: Optional[str] = None, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None,
     page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db), _: User = Depends(require_admin),
@@ -253,6 +277,8 @@ def list_log(
         q = q.filter(NotificationLog.status.in_([s.strip() for s in status.split(",") if s.strip()]))
     if event_key:
         q = q.filter(NotificationLog.event_key == event_key)
+    if channel:
+        q = q.filter(NotificationLog.channel.in_([c.strip() for c in channel.split(",") if c.strip()]))
     if user_id:
         q = q.filter(NotificationLog.user_id == user_id)
     if start_date:
@@ -275,9 +301,10 @@ def log_summary(db: Session = Depends(get_db), _: User = Depends(require_admin))
     cfg = settings_service.get_all(db)
     since = nt.utcnow() - timedelta(days=30)
     counts = dict(db.query(NotificationLog.status, func.count()).filter(
-        NotificationLog.created_at >= since).group_by(NotificationLog.status).all())
+        NotificationLog.created_at >= since, NotificationLog.channel != "push").group_by(NotificationLog.status).all())
     wallet = nt.last_wallet(db)
     return {
+        "push_ready": push_service.ready(cfg),
         "enabled": bool(cfg.get("notify.enabled")), "test_mode": bool(cfg.get("notify.test_mode")),
         "configured": bool(str(cfg.get("notify.wa_phone_number_id") or "").strip()),
         "last_30_days": counts, "wallet": wallet,
@@ -294,6 +321,23 @@ def resend(log_id: int, db: Session = Depends(get_db), actor: User = Depends(req
     if old.status in ("sending", "queued"):
         raise HTTPException(400, detail="This message is still waiting to be sent.")
     cfg = settings_service.get_all(db)
+    if old.channel == "push":
+        if not push_service.ready(cfg):
+            raise HTTPException(400, detail="Phone notifications are switched off (Notifications → Phone setup).")
+        row = NotificationLog(
+            event_key=old.event_key, channel="push", user_id=old.user_id, variables=old.variables,
+            context=old.context, related_type=old.related_type, related_id=old.related_id, status="sending",
+            attempts=1, dedupe_key=f"resend:{old.id}:{secrets.token_hex(6)}", manual=True,
+            send_after=nt.utcnow(), created_by=actor.id,
+        )
+        db.add(row)
+        db.flush()
+        nt.send_row(db, row, cfg)
+        db.commit()
+        if row.status != "sent":
+            raise HTTPException(400, detail=row.error or "Firebase did not accept the message")
+        u = db.get(User, old.user_id) if old.user_id else None
+        return {"success": True, "log": _log_dict(row, {u.id: u.name} if u else {})}
     if not nt.is_enabled(cfg):
         raise HTTPException(400, detail="WhatsApp notifications are switched off.")
     user = db.get(User, old.user_id) if old.user_id else None
@@ -457,3 +501,152 @@ def public_receipt_pdf(receipt_id: int, exp: int, sig: str, db: Session = Depend
         "Content-Disposition": f'inline; filename="R-{receipt_id:05d}.pdf"',
         "Cache-Control": "private, no-store",
     })
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Phone (push) notifications
+# ══════════════════════════════════════════════════════════════════════════
+
+@router.get("/api/notifications/push/status")
+def push_status(db: Session = Depends(get_db), actor: User = Depends(require_admin)):
+    cfg = settings_service.get_all(db)
+    sa = push_service.service_account(cfg)
+    by_role = dict(db.query(User.role, func.count(DeviceToken.id)).join(DeviceToken, DeviceToken.user_id == User.id)
+                   .group_by(User.role).all())
+    users_with_app = db.query(func.count(func.distinct(DeviceToken.user_id))).scalar() or 0
+    since = nt.utcnow() - timedelta(days=30)
+    counts = dict(db.query(NotificationLog.status, func.count()).filter(
+        NotificationLog.channel == "push", NotificationLog.created_at >= since).group_by(NotificationLog.status).all())
+    return {
+        "enabled": bool(cfg.get("notify.push_enabled")), "key_saved": sa is not None,
+        "project_id": sa.get("project_id") if sa else None,
+        "ready": push_service.ready(cfg),
+        "phones": {"admin": int(by_role.get("admin", 0)), "tenant": int(by_role.get("tenant", 0))},
+        "users_with_app": int(users_with_app),
+        "my_phones": db.query(DeviceToken).filter(DeviceToken.user_id == actor.id).count(),
+        "last_30_days": counts,
+    }
+
+
+@router.post("/api/notifications/push/test")
+def push_test(db: Session = Depends(get_db), actor: User = Depends(require_admin)):
+    """Send a test notification to the phones where THIS admin is signed in to the app."""
+    cfg = settings_service.get_all(db)
+    if push_service.service_account(cfg) is None:
+        raise HTTPException(400, detail="Save the Firebase key first.")
+    tokens = db.query(DeviceToken).filter(DeviceToken.user_id == actor.id).all()
+    if not tokens:
+        raise HTTPException(400, detail="Open the Android app on your phone and sign in as this admin first, "
+                                        "then try again.")
+    ok, errors = 0, []
+    for t in tokens:
+        res = push_service.send(cfg, t.token, "Test notification ✅",
+                                "Phone notifications are working.", {"link": "inbox", "event": "test"})
+        if res.ok:
+            ok += 1
+        else:
+            errors.append(res.error)
+            if res.unregistered:
+                db.delete(t)
+    db.commit()
+    if not ok:
+        raise HTTPException(400, detail="; ".join(dict.fromkeys(e for e in errors if e)) or "Not delivered")
+    return {"success": True, "message": f"Sent to {ok} of {len(tokens)} phone(s)", "errors": errors}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Announcements
+# ══════════════════════════════════════════════════════════════════════════
+
+def _announcement_dict(a: Announcement, names: dict) -> dict:
+    try:
+        target = json.loads(a.target or "[]")
+    except ValueError:
+        target = []
+    return {"id": a.id, "title": a.title, "body": a.body, "audience": a.audience, "target": target,
+            "push": a.push, "whatsapp": a.whatsapp, "recipients": a.recipients,
+            "created_by": names.get(a.created_by), "created_at": a.created_at.isoformat() if a.created_at else None}
+
+
+@router.get("/api/notifications/announcements")
+def list_announcements(page: int = Query(1, ge=1), limit: int = Query(20, ge=1, le=100),
+                       db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    q = db.query(Announcement)
+    total = q.count()
+    rows = q.order_by(Announcement.id.desc()).offset((page - 1) * limit).limit(limit).all()
+    ids = {a.created_by for a in rows if a.created_by}
+    names = {u.id: u.name for u in db.query(User.id, User.name).filter(User.id.in_(ids)).all()} if ids else {}
+    read = {}
+    if rows:
+        from models.schema import UserNotification
+        for aid, total_n, read_n in db.query(
+                UserNotification.related_id, func.count(UserNotification.id), func.count(UserNotification.read_at)
+        ).filter(UserNotification.related_type == "announcement",
+                 UserNotification.related_id.in_([a.id for a in rows])).group_by(UserNotification.related_id).all():
+            read[aid] = int(read_n)
+    out = []
+    for a in rows:
+        d = _announcement_dict(a, names)
+        d["read"] = read.get(a.id, 0)
+        out.append(d)
+    return {"total": total, "page": page, "limit": limit, "data": out}
+
+
+def _announcement_targets(db: Session, body: AnnouncementIn) -> List[User]:
+    q = db.query(User).filter(User.role == "tenant", User.is_active.is_(True))
+    if body.audience == "tenants":
+        q = q.filter(User.id.in_(body.user_ids or [-1]))
+    elif body.audience == "complexes":
+        uids = {u for (u,) in db.query(UserShop.user_id).join(Shop, Shop.id == UserShop.shop_id)
+                .filter(Shop.complex_id.in_(body.complex_ids or [-1])).distinct().all()}
+        q = q.filter(User.id.in_(uids or [-1]))
+    else:
+        # "All tenants" = everyone who currently has a shop.
+        uids = {u for (u,) in db.query(UserShop.user_id).distinct().all()}
+        q = q.filter(User.id.in_(uids or [-1]))
+    return q.order_by(User.name).all()
+
+
+@router.post("/api/notifications/announcements")
+def send_announcement(body: AnnouncementIn, db: Session = Depends(get_db), actor: User = Depends(require_admin)):
+    cfg = settings_service.get_all(db)
+    users = _announcement_targets(db, body)
+    if not users:
+        raise HTTPException(400, detail="No active tenants match this choice.")
+    ec = nt.event_config(db, "announcement")
+    wa_possible = nt.is_enabled(cfg) and bool(ec["wa_template_name"])
+    if body.whatsapp and not wa_possible:
+        raise HTTPException(400, detail="WhatsApp is not ready for announcements: switch WhatsApp on and choose an "
+                                        "approved template for 'Announcement' (WhatsApp → Messages).")
+    push_ready = push_service.ready(cfg)
+    phones = db.query(func.count(func.distinct(DeviceToken.user_id))).filter(
+        DeviceToken.user_id.in_([u.id for u in users])).scalar() or 0
+    wa_count = sum(1 for u in users if u.notify_enabled and (nt.normalize_number(u.whatsapp_number)
+                                                              or nt.normalize_number(u.mobile)))
+    preview = {
+        "recipients": len(users), "names": [u.name for u in users[:50]],
+        "push_ready": push_ready, "with_app": int(phones) if push_ready else 0,
+        "whatsapp_possible": wa_possible, "whatsapp_count": wa_count if body.whatsapp else 0,
+        "estimated_cost": round(wa_count * COST_PER_MESSAGE, 2) if body.whatsapp else 0,
+    }
+    if not body.confirm:
+        return preview
+    a = Announcement(title=body.title.strip(), body=body.body.strip(), audience=body.audience,
+                     target=json.dumps(body.complex_ids if body.audience == "complexes" else
+                                       body.user_ids if body.audience == "tenants" else []),
+                     push=bool(body.push and push_ready), whatsapp=bool(body.whatsapp),
+                     recipients=len(users), created_by=actor.id, created_at=nt.utcnow())
+    db.add(a)
+    db.flush()
+    channels = {"inapp"} | ({"push"} if body.push else set()) | ({"whatsapp"} if body.whatsapp else set())
+    for u in users:
+        nt.notify(db, "announcement", user=u, context={"headline": a.title, "message": a.body},
+                  dedupe=f"announce:{a.id}", related=("announcement", a.id), actor_id=actor.id,
+                  manual=True, channels=channels)
+    write_audit(db, actor.id, "SEND", "announcements", a.id,
+                new_data={"title": a.title, "audience": a.audience, "recipients": len(users),
+                          "push": a.push, "whatsapp": a.whatsapp})
+    db.commit()
+    names = {actor.id: actor.name}
+    return {"success": True, "announcement": _announcement_dict(a, names), **preview,
+            "message": f"Sent to {len(users)} tenant(s)"}

@@ -467,6 +467,24 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "label": "Send SMS when WhatsApp fails",
         "help": "Only when SMS is on and that message has a DLT template set.",
     },
+    # ── Phone (push) notifications through Firebase, and the in-app 🔔 ──
+    # Edited on the admin "Notifications" screen.
+    "notify.push_enabled": {
+        "value": False, "type": "bool", "category": "Push notifications",
+        "label": "Phone notifications (push) on",
+        "help": "Sends notifications to phones that have the Android app. Needs the Firebase key below.",
+    },
+    "notify.push_service_account": {
+        "value": "", "type": "secret", "category": "Push notifications",
+        "label": "Firebase service account key (JSON)",
+        "help": "Firebase console -> Project settings -> Service accounts -> Generate new private key. "
+                "Paste the whole file. Never shown again once saved; leave blank to keep it.",
+    },
+    "notify.inbox_keep_days": {
+        "value": 180, "type": "int", "category": "Push notifications",
+        "label": "Keep 🔔 notifications for (days)",
+        "help": "Older notifications are deleted by the nightly run.",
+    },
 }
 
 NOTIFY_PREFIX = "notify."
@@ -747,6 +765,18 @@ def _validate(values: Dict[str, Any], current: Optional[Dict[str, Any]] = None) 
     for key in ("notify.quiet_start_hour", "notify.quiet_end_hour"):
         if key in values and not (0 <= int(values[key]) <= 23):
             raise ValueError("Quiet hours must be between 0 and 23")
+    if "notify.inbox_keep_days" in values and not (30 <= int(values["notify.inbox_keep_days"]) <= 730):
+        raise ValueError("Keep notifications for 30 to 730 days")
+    if "notify.push_service_account" in values and str(values["notify.push_service_account"]).strip():
+        import json as _json
+        try:
+            sa = _json.loads(str(values["notify.push_service_account"]))
+        except ValueError:
+            raise ValueError("Firebase key must be the whole JSON file (it starts with { and ends with })")
+        missing = [k for k in ("project_id", "client_email", "private_key") if not (isinstance(sa, dict) and sa.get(k))]
+        if missing or sa.get("type") not in (None, "service_account"):
+            raise ValueError("This is not a Firebase service account key (missing: "
+                             + (", ".join(missing) or "type service_account") + ")")
     if "notify.daily_reminder_limit" in values and not (1 <= int(values["notify.daily_reminder_limit"]) <= 20):
         raise ValueError("Reminders per day must be between 1 and 20")
     if "notify.test_number" in values and str(values["notify.test_number"]).strip():
