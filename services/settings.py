@@ -72,6 +72,13 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "label": "Support contact",
         "help": "Phone or email shown to tenants who need help signing in.",
     },
+    "app.android_release_repo": {
+        "value": "tejasgund/shopmanagement-frontend", "type": "str", "category": "Branding",
+        "label": "Android app: GitHub repository",
+        "help": "owner/repo whose GitHub Releases hold the Android app (made by the 'Android APK' "
+                "build). The website's 'Download app' buttons and the app's 'new version' notice use "
+                "its latest release. Leave blank to hide them.",
+    },
     "app.payment_methods": {
         "value": "Cash, UPI or bank transfer at the office.", "type": "str", "category": "Branding",
         "label": "How to pay (tenant portal)",
@@ -849,5 +856,9 @@ def _validate(values: Dict[str, Any], current: Optional[Dict[str, Any]] = None) 
         sid = str(values["notify.sms_sender_id"]).strip()
         if not (3 <= len(sid) <= 6 and sid.isalpha()):
             raise ValueError("SMS sender ID must be 3-6 letters")
+    if "app.android_release_repo" in values and str(values["app.android_release_repo"]).strip():
+        import re as _re
+        if not _re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(values["app.android_release_repo"]).strip()):
+            raise ValueError("Android app repository must look like owner/repo")
     if "app.name" in values and not str(values["app.name"]).strip():
         raise ValueError("Application name cannot be empty")

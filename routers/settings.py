@@ -49,6 +49,17 @@ def public_settings(db: Session = Depends(get_db)):
     }
 
 
+@router.get("/api/app/latest", tags=["Settings"])
+def latest_android_app(db: Session = Depends(get_db)):
+    """
+    The newest Android app (version + download link) for the website's
+    "Download app" buttons and the app's "new version" notice. Public: the
+    sign-in page shows it. See services/app_release.py.
+    """
+    from services import app_release
+    return app_release.latest(settings_service.get_all(db).get("app.android_release_repo"))
+
+
 @router.get("/api/settings", tags=["Settings"])
 def get_settings(db: Session = Depends(get_db), _: User = Depends(require_admin)):
     """
